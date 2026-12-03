@@ -1,7 +1,15 @@
 """Kernel analog forecasting of the El Nino Southern Oscillation.
 
-The training and test data used for experiment ENSO_FROM_ERA5_NINO34SST
+The data and output associated with experiments ELNINO_*_FROM_ERA5_NINO34_SST
 are included under /examples/enso/data.
+
+Running this script with options EXTRACT_DATA_MODE, TUNE_KERNEL_MODE,
+KERNEL_EIGEN_MODE, KAF_EXPANSION_COEFFS_MODE, KAF_PREDS_MODE, and
+SKILL_SCORES_MODE set to "read" and PLOT_MODE set to "show" will read the
+previously computed data and results and make associated plots.
+
+Use options "calc" to execute the computations in this script without saving,
+and "calcsave" to execute and save the results to disk.
 """
 
 import jax.numpy as jnp
@@ -89,7 +97,7 @@ class Experiment(StrEnum):
     """Prediction of the 1997-98 El Nino from ERA5 Indo-Pacific SST."""
 
 
-EXPERIMENT: Experiment = Experiment.ELNINO_1998_FROM_ERA5_IPSST
+EXPERIMENT: Experiment = Experiment.ELNINO_2027_FROM_ERA5_NINO34SST
 IDX_GPU: int | Sequence[int] | None = 0
 XLA_MEM_FRACTION: str | None = "0.95"
 XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
@@ -103,15 +111,15 @@ KERNEL_NORMALIZATION: Literal["diffusion_maps", "bistochastic"] = (
 MATPLOTLIB_BACKEND: Literal["Agg"] | None = None
 OUTPUT_DATA_DIR = "examples/enso/data"
 NUM_TABULATE = 40
-EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "calc"
-TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "calc"
-KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
-KERNEL_PROJECTION_MODE: Literal["calc", "calcsave", "read"] = "calc"
-KAF_EXPANSION_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calc"
-KAF_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
-SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "calc"
+EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "read"
+TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "read"
+KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "read"
+KAF_EXPANSION_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "read"
+KAF_PREDS_MODE: Literal["calc", "calcsave", "read"] = "read"
+SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "read"
+KERNEL_PROJECTION_MODE: Literal["calc", "calcsave", "read"] | None = None
 PLOT_MODE: Literal["save", "show", "saveshow"] | None = "show"
-WHICH_PLOTS: set[Plots] = {"skill_scores"}
+WHICH_PLOTS: set[Plots] = {"all"}
 DELAY_PLOT_MODE: Literal["backward", "central"] = "central"
 PLT_DATE_RANGE: tuple[str, str] | None = None
 KERNEL_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
@@ -987,7 +995,9 @@ compute_kernel_eigen_projections = timeit(
     netcdfit(
         clim.compute_eigenfunction_projections,
         io=io,
-        mode=KERNEL_PROJECTION_MODE,
+        mode=KERNEL_PROJECTION_MODE
+        if KERNEL_PROJECTION_MODE is not None
+        else "calc",
         fname="kernel_eigen_proj",
     )
 )

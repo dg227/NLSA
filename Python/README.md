@@ -1,6 +1,6 @@
 # Python NLSA code
 
-Requires Python 3.12 or above.
+Requires Python 3.13 or above.
 
 
 ## Installation
@@ -26,7 +26,7 @@ pip install -e .
 
 - NVIDIA GPU installation:
 ```shell
-pip install -e ".[cuda]"
+pip install -e ".[cuda13]"
 ```
 
 - Additional dependencies for development:
@@ -34,11 +34,15 @@ pip install -e ".[cuda]"
 pip install -e ".[dev]"
 ```
 
-- Install with multiple options:
+- Additional dependencies for Xarray:
 ```shell
-pip install -e ".[cuda, dev]"
+pip install -e ".[xarray_complete]"
 ```
 
+- Install with multiple options:
+```shell
+pip install -e ".[cuda13, dev, xarray_complete]"
+```
 
 ## Running the examples
 
@@ -52,21 +56,3 @@ Deactivate virtual environment:
 deactivate
 ```
 
-Save notebook to HTML, including current state of widgets (check that Settings -> Save Widget State Automatically is selected):
-
-```shell
-jupyter nbconvert --to html --no-input <notebook_name>.ipynb
-```
-
-Running from REPL:
-
-```python
-import importlib as i
-nl = i.import_module("nlsa")
-i.reload(nl)
-```
-
-List installed packages:
-```shell
-pip freeze > requirements.txt
-```
