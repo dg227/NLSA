@@ -1,5 +1,9 @@
 """Provide classes and functions for Koopmman operator computations in JAX."""
 
+# TODO: Consider the following refactoring of class names:
+# KoopmanEigen -> Eigen
+# KoopmanEigenShardings -> EigenShardings
+# KoopmanParsDiff -> DiffusionRegularizationPars
 import jax
 import jax.numpy as jnp
 import jax.numpy.linalg as jla
@@ -87,14 +91,18 @@ class KoopmanEigen(NamedTuple):
 
     def isel(self, s: SliceItem) -> Self:
         """Slice a KoopmanEigen object."""
+        if isinstance(s, slice):
+            idxs = s
+        else:
+            idxs = jnp.asarray(s)
         return type(self)(
-            evals=self.evals[s],
-            gen_evals=self.gen_evals[s],
-            efreqs=self.efreqs[s],
-            engys=self.engys[s],
-            eperiods=self.eperiods[s],
-            evec_coeffs=self.evec_coeffs[s],
-            dual_evec_coeffs=self.dual_evec_coeffs[s],
+            evals=self.evals[idxs],
+            gen_evals=self.gen_evals[idxs],
+            efreqs=self.efreqs[idxs],
+            engys=self.engys[idxs],
+            eperiods=self.eperiods[idxs],
+            evec_coeffs=self.evec_coeffs[idxs],
+            dual_evec_coeffs=self.dual_evec_coeffs[idxs],
         )
 
     # NOTE: We could consider making kernel_eigen and which_kernel_eigs

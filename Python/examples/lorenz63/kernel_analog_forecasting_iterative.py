@@ -65,6 +65,7 @@ type Plots = Literal[
 EXPERIMENT: Experiment = Experiment.TEST
 IDX_GPU: Sequence[int] | None = None  # 0
 XLA_MEM_FRACTION: str | None = "0.95"
+XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
 JAX_CACHE_DIR: str | None = "jax_cache"
 FP: Literal["f32", "f64"] = "f32"
 CONE_KERNEL: bool = False
@@ -93,9 +94,10 @@ INITIALIZATION_TIMES_PLT: Sequence[int] | Literal["interactive"] | None = (
 
 jax_env = l63.initialize_jax(
     idx_gpu=IDX_GPU,
-    xla_mem_fraction=XLA_MEM_FRACTION,
-    fp=FP,
     cache_dir=JAX_CACHE_DIR,
+    xla_mem_fraction=XLA_MEM_FRACTION,
+    xla_gpu_autotune_level=XLA_GPU_AUTOTUNE_LEVEL,
+    fp=FP,
 )
 l63.initialize_matplotlib(backend=MATPLOTLIB_BACKEND)
 

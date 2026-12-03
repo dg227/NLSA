@@ -18,7 +18,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import xarray as xr
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from jax import Array, NamedSharding, vmap
@@ -26,7 +26,12 @@ from jax.typing import DTypeLike
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
 from nlsa.jax.eofs import EEOFEigen
-from nlsa.jax.kernels import KernelEigen, KernelPars
+from nlsa.jax.kernels import (
+    ConePars,
+    KernelEigen,
+    KernelPars,
+    TunePars,
+)
 from nlsa.jax.koopman import KoopmanEigen, KoopmanPars
 from nlsa.jax.stats import anomaly_correlation_coefficient, normalized_rmse
 from nlsa.jax.typing import typestable_jit
@@ -41,6 +46,9 @@ from nlsa_models.core import (
     ALL as ALL,
     DEFAULT as DEFAULT,
     JaxEnv as JaxEnv,
+    KAFPredPars as KAFPredPars,
+    KoopmanPredPars as KoopmanPredPars,
+    KoopmanKAFPredPars as KoopmanKAFPredPars,
     Matrix,
     NPMatrix,
     NPVector,
@@ -61,6 +69,7 @@ from typing import (
     Literal,
     NamedTuple,
     Protocol,
+    SupportsIndex,
     assert_never,
     runtime_checkable,
 )
@@ -89,6 +98,7 @@ type Vtsts = Array  # Collection of vectors in L2 with respect to test dataset
 type Idx = int | Array  # basis vector index
 type F[*Ss, T] = Callable[[*Ss], T]  # Shorthand for Callables
 
+type DelayEmbeddingAlignment = Literal["start", "center", "end"]
 type RollingMode = Literal["forward", "backward", "center"]
 type SpaceSampling = Literal[
     "pointwise",
@@ -114,6 +124,11 @@ class ImplementsGriddedDataSpecs[T: TimeSampling, S: SpaceSampling, Dat](
     @property
     def input_varnames(self) -> Sequence[str]:
         """Return input_varnames property of GriddedDataSpecs protocol."""
+        ...
+
+    @property
+    def is_ocean_only(self) -> Sequence[bool]:
+        """Check if variables are ocean-only."""
         ...
 
     @property
@@ -307,6 +322,7 @@ class ImplementsTimedCovariate(ImplementsCovariate, Protocol):
         ...
 
 
+# TODO: Extend this protocol to allow JAX arrays as responses.
 @runtime_checkable
 class ImplementsResponse(Protocol):
     """Represent objects that contain response data."""
@@ -410,6 +426,9 @@ class Response[T: TimeSampling](NamedTuple):
         return str(self.specs)
 
 
+# TODO: Consider moving covariate and response outside of DataPars.
+# Whether here or outside this class, covariate and response could implement
+# Read/Into protocols, generating the data.
 @dataclass(frozen=True, slots=True)
 class DataPars[T: TimeSampling]:
     """Dataclass containing training and test data parameter values."""
@@ -437,6 +456,9 @@ class DataPars[T: TimeSampling]:
 
     velocity_fd_order: Literal[2, 4, 6, 8] | None = None
     """Finite-difference order for velocity data."""
+
+    velocity_fd_extrap: bool = True
+    """Extrapolate at the dataset boundaries when computing velocity FD."""
 
     eval_batch_size: int | None = None
     """Number of batches for batchwise evaluation."""
@@ -469,7 +491,7 @@ class DataPars[T: TimeSampling]:
     @property
     def num_velocity_fd(self) -> int:
         """Number of extra samples for velocity finite differencing."""
-        if self.velocity_fd_order is not None:
+        if self.velocity_fd_order is not None and not self.velocity_fd_extrap:
             num_vel_fd = self.velocity_fd_order
         else:
             num_vel_fd = 0
@@ -566,6 +588,132 @@ class DataPars[T: TimeSampling]:
 
 
 @dataclass(frozen=True, slots=True)
+class KAFTrainPars[T: TimeSampling]:
+    """Dataclass containing the training parameter values."""
+
+    data: DataPars[T]
+    """Training data parameters."""
+
+    tune: TunePars
+    """Kernel tuning parameters."""
+
+    kernel: KernelPars
+    """Kernel eigendecomposition parameters."""
+
+    pred: KAFPredPars
+    """Prediction parameters."""
+
+    cone: ConePars | None = None
+    """Cone kernel parameters."""
+
+    bw_tune: TunePars | None = None
+    """Tuning parameters for kernel bandwidth function."""
+
+    def __str__(self) -> str:
+        """Create string representation of training parameters."""
+        if self.cone is not None:
+            cone_str = str(self.cone)
+        else:
+            cone_str = ""
+        if self.bw_tune is None:
+            bw_tune_str = ""
+        else:
+            bw_tune_str = str(self.bw_tune)
+        return "_".join(
+            filter(
+                None,
+                (
+                    str(self.data),
+                    str(self.tune),
+                    bw_tune_str,
+                    cone_str,
+                    str(self.kernel),
+                    str(self.pred),
+                ),
+            )
+        )
+
+    # TODO: Complete this
+    def tabulate(self, show: bool = True) -> str:
+        """Create tabulated summary of the properties of a TrainPars object."""
+        tables = [self.data.tabulate(name="Training data", show=show)]
+        return "".join(tables)
+
+
+@dataclass(frozen=True, slots=True)
+class KoopmanKAFTrainPars[T: TimeSampling, K: KoopmanPars]:
+    """Training parameters for Koopman eigendecomposition with KAF."""
+
+    data: DataPars[T]
+    """Training data parameters."""
+
+    tune: TunePars
+    """Kernel tuning parameters."""
+
+    kernel: KernelPars
+    """Kernel eigendecomposition parameters."""
+
+    koopman: K
+    """Koopman operator approximation parameters."""
+
+    koopman_pred: KoopmanPredPars
+    """Prediction parameters for Koopman-based prediction of the response."""
+
+    koopman_kaf_pred: KoopmanKAFPredPars
+    """Prediction parameters for KAF of Koopman eigenfunctions."""
+
+    cone: ConePars | None = None
+    """Cone kernel parameters."""
+
+    bw_tune: TunePars | None = None
+    """Tuning parameters for kernel bandwidth function."""
+
+    kaf_tune: TunePars | None = None
+    """KAF kernel tuning parameters."""
+
+    kaf_kernel: KernelPars | None = None
+    """KAF kernel eigendecomposition parameters."""
+
+    kaf_cone: ConePars | None = None
+    """KAF cone kernel parameters."""
+
+    kaf_bw_tune: TunePars | None = None
+    """KAF tuning parameters for kernel bandwidth function."""
+
+    def __str__(self) -> str:
+        """Create string representation of training parameters."""
+        return "_".join(
+            map(
+                str,
+                filter(
+                    None,
+                    (
+                        self.data,
+                        self.bw_tune,
+                        self.cone,
+                        self.tune,
+                        self.kernel,
+                        self.koopman,
+                        self.koopman_kaf_pred,
+                        self.kaf_bw_tune,
+                        self.kaf_cone,
+                        self.kaf_tune,
+                        self.kaf_kernel,
+                    ),
+                ),
+            )
+        )
+
+    # TODO: Complete this
+    def tabulate(self, show: bool = True) -> str:
+        """Create tabulated summary of the properties of a TrainPars object."""
+        tables = [
+            self.data.tabulate(name="Training data", show=show),
+        ]
+        return "".join(tables)
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectionPars[T: TimeSampling]:
     """Dataclass containing projection parameters onto principal components."""
 
@@ -603,6 +751,144 @@ class ProjectionPars[T: TimeSampling]:
         if show:
             print(table)
         return table
+
+
+@dataclass(frozen=True, slots=True)
+class TestPars[T: TimeSampling]:
+    """Dataclass containing test parameter values."""
+
+    num_pred_steps: int
+    """Number of prediction steps."""
+
+    data: DataPars[T]
+    """Test data parameters."""
+
+    # TODO: Complete this
+    def tabulate(self, show: bool = True) -> str:
+        """Create tabulated summary of the properties of a TestPars object."""
+        tables = (
+            self.data.tabulate(name="Test data", show=show),
+            tabulate([{"Number of prediction steps": self.num_pred_steps}]),
+        )
+
+        return "".join(tables)
+
+
+@dataclass(frozen=True, slots=True)
+class ModeFamilyPars:
+    """Dataclass containing parameters for families of climate modes."""
+
+    idx: list[int]
+    """Mode indices."""
+
+    name: str | None = None
+    """Mode name."""
+
+    delay_embedding_alignment: DelayEmbeddingAlignment = "end"
+    """Alignment of the ENSO eigenfunctions relative to embedding window."""
+
+    def __str__(self) -> str:
+        """Create string representation of mode parameters."""
+        if isinstance(self.idx, SupportsIndex):
+            idx_str = f"idx{self.idx}"
+        else:
+            idx_str = "idx" + "_".join(map(str, self.idx))
+        return "_".join(
+            filter(
+                None,
+                (
+                    self.name,
+                    idx_str,
+                    self.delay_embedding_alignment,
+                ),
+            )
+        )
+
+    def tabulate(self, name: str = "ModeFamily", show: bool = True) -> str:
+        """Create table of the properties of an ModePars object."""
+        headers = [name, "Property Value"]
+        data = {
+            "Name": self.name,
+            "Eigenfunction indices": self.idx,
+            "Delay embedding alignment": self.delay_embedding_alignment,
+        }
+        table = tabulate(data.items(), headers=headers)
+        if show:
+            print(table)
+        return table
+
+
+@dataclass(frozen=True, slots=True)
+class KAFExperimentPars[T: TimeSampling]:
+    """Parameter values for kernel analog forecasting experiments."""
+
+    train: KAFTrainPars[T]
+    """Training parameters."""
+
+    test: TestPars[T]
+    """Test parameters."""
+
+    kernel_projection: ProjectionPars[T] | None = None
+    """Projection parameters."""
+
+    def tabulate(self, show: bool = True) -> str:
+        """Create tabulated summary of the properties of a Pars object."""
+        if self.kernel_projection is not None:
+            kernel_proj_tab = self.kernel_projection.tabulate(show=show)
+        else:
+            kernel_proj_tab = None
+        tables = (
+            self.train.tabulate(show=show),
+            self.test.tabulate(show=show),
+            kernel_proj_tab,
+        )
+        return "".join(filter(None, tables))
+
+
+@dataclass(frozen=True, slots=True)
+class KoopmanKAFExperimentPars[T: TimeSampling, K: KoopmanPars]:
+    """Parameter values for Koopman spectral analysis with KAF."""
+
+    train: KoopmanKAFTrainPars[T, K]
+    """Training parameters."""
+
+    test: TestPars[T]
+    """Test parameters."""
+
+    kernel_projection: ProjectionPars[T] | None = None
+    """Kernel projection parameters."""
+
+    koopman_projection: ProjectionPars[T] | None = None
+    """Kernel projection parameters."""
+
+    koopman_mode_family: Mapping[str, ModeFamilyPars] | None = None
+    """Koopman mode family parameters."""
+
+    def tabulate(self, show: bool = True) -> str:
+        """Create tabulated summary of the properties of a Pars object."""
+        if self.kernel_projection is not None:
+            kernel_proj_tab = self.kernel_projection.tabulate(show=show)
+        else:
+            kernel_proj_tab = None
+        if self.koopman_projection is not None:
+            koopman_proj_tab = self.koopman_projection.tabulate(show=show)
+        else:
+            koopman_proj_tab = None
+        if self.koopman_mode_family is not None:
+            koopman_mode_family_tabs = (
+                m.tabulate(show=show)
+                for m in self.koopman_mode_family.values()
+            )
+        else:
+            koopman_mode_family_tabs = ()
+        tables = (
+            self.train.tabulate(show=show),
+            self.test.tabulate(show=show),
+            *koopman_mode_family_tabs,
+            kernel_proj_tab,
+            koopman_proj_tab,
+        )
+        return "".join(filter(None, tables))
 
 
 class Data(NamedTuple):
@@ -1227,6 +1513,12 @@ def make_data_driven_tangent_evaluation_functional_fd[T: TimeSampling](
 # In this particular function, the only things that we need from DataPars are
 # delay_embedding end and num_samples. These could be easily defined as a
 # protocol.
+#
+# TODO: We should pass covariates and responses as separate arguments rather
+# than lumping them in train_data. The function could also use a
+# delay_embedding_alignment parameter that optionally performs alignment
+# of the responses to the end or center of the delay embedding window of the
+# covariates.
 def compute_kaf_expansion_coeffs[T: TimeSampling](
     pars: tuple[DataPars[T], KernelPars],
     impl_l2: Callable[[Data], alg.ImplementsL2FnAlgebra[Yd, R, V, R]],
@@ -1235,21 +1527,30 @@ def compute_kaf_expansion_coeffs[T: TimeSampling](
     kernel_eigen: KernelEigen,
     num_steps: int,
     which_eigs: int | tuple[int, int] | list[int] | None = None,
-    responses: Array | None = None,
+    response: Array | None = None,
     jit: bool = True,
 ) -> Array:
-    """Compute basis expansion coefficients for kernel analog forecast."""
+    """Compute basis expansion coefficients for kernel analog forecast.
+
+    If response is None, this function uses train.data.response as the
+    response data, time-aligned such that a zero-lead prediction (nowcasting)
+    estimates the value of the response at the end of the embedding window for
+    the covariates.
+
+    If response is an Array, it is used directly as the response data with no
+    additional time alignment.
+    """
     data_pars, kernel_pars = pars
     impl_basis = knl.make_data_driven_eigenbasis(
         kernel_pars, impl_l2, kernel, which_eigs
     )
     anal: Callable[[Data, Vs, KernelEigen], Rs]
-    if responses is not None:
+    if response is not None:
         anal = knl.make_kaf_analysis_operator(
             impl_basis,
             num_steps,
         )
-        coeffs = anal(train_data, responses, kernel_eigen)
+        coeffs = anal(train_data, response, kernel_eigen)
         if jit:
             anal = typestable_jit(anal)
     else:
@@ -1266,7 +1567,7 @@ def compute_kaf_expansion_coeffs[T: TimeSampling](
     return coeffs
 
 
-def compute_koopman_response_coeffs[D: DTypeLike, L: int, T: TimeSampling](
+def compute_koopman_expansion_coeffs[D: DTypeLike, L: int, T: TimeSampling](
     pars: tuple[DataPars[T], KernelPars, KoopmanPars],
     c_l: L2VectorAlgebra[tuple[L], D],
     impl_l2: Callable[[Data], alg.ImplementsL2FnAlgebra[Yd, R, V, R]],
@@ -1275,6 +1576,7 @@ def compute_koopman_response_coeffs[D: DTypeLike, L: int, T: TimeSampling](
     kernel_eigen: KernelEigen,
     koopman_eigen: KoopmanEigen,
     which_eigs: int | tuple[int, int] | list[int] | None = None,
+    delay_embedding_alignment: DelayEmbeddingAlignment = "end",
     jit: bool = True,
 ) -> Cs:
     """Compute basis expansion coefficients for Koopman forecast."""
@@ -1297,7 +1599,13 @@ def compute_koopman_response_coeffs[D: DTypeLike, L: int, T: TimeSampling](
     impl_koopman_basis = koop.make_data_driven_eigenbasis(
         koopman_pars, c_l, impl_kernel_basis, which_eigs
     )
-    i0 = data_pars.delay_embedding_end
+    match delay_embedding_alignment:
+        case "start":
+            i0 = data_pars.delay_embedding_origin
+        case "center":
+            i0 = data_pars.delay_embedding_center
+        case "end":
+            i0 = data_pars.delay_embedding_end
     i1 = i0 + data_pars.num_samples
     anal: Callable[[Data, Vs, KernelEigen, KoopmanEigen], Cs] = (
         koop.make_koopman_analysis_operator(
@@ -1310,20 +1618,73 @@ def compute_koopman_response_coeffs[D: DTypeLike, L: int, T: TimeSampling](
     return anal(train_data, train_data.response, kernel_eigen, koopman_eigen)
 
 
+def phase_align_koopman_eigen[D: DTypeLike, L: int, T: TimeSampling](
+    pars: tuple[DataPars[T], KernelPars, KoopmanPars],
+    c_l: L2VectorAlgebra[tuple[L], D],
+    impl_l2: Callable[[Data], alg.ImplementsL2FnAlgebra[Yd, R, V, R]],
+    train_data: Data,
+    kernel: Callable[[Yd, Yd], R] | Callable[[Data, Yd, Yd], R],
+    kernel_eigen: KernelEigen,
+    koopman_eigen: KoopmanEigen,
+    which_eigs: int | list[int] | None = None,
+    delay_embedding_alignment: DelayEmbeddingAlignment = "end",
+    jit: bool = True,
+) -> tuple[KoopmanEigen, Cs]:
+    """Phase-align Koopman eigenfunctions relative to the response data."""
+    proj_coeffs = compute_koopman_expansion_coeffs(
+        pars,
+        c_l,
+        impl_l2,
+        train_data,
+        kernel,
+        kernel_eigen,
+        koopman_eigen,
+        which_eigs,
+        delay_embedding_alignment,
+        jit,
+    )
+    phases = proj_coeffs / jnp.abs(proj_coeffs)
+    idxs = jnp.asarray(which_eigs)
+    evec_coeffs = koopman_eigen.evec_coeffs.at[idxs].divide(
+        phases[:, jnp.newaxis]
+    )
+    dual_evec_coeffs = koopman_eigen.dual_evec_coeffs.at[idxs].multiply(
+        phases[:, jnp.newaxis]
+    )
+    rotated_koopman_eigen = koopman_eigen._replace(
+        evec_coeffs=evec_coeffs, dual_evec_coeffs=dual_evec_coeffs
+    )
+    return rotated_koopman_eigen, proj_coeffs
+
+
 def compute_response_skill_scores[T: TimeSampling](
     data_pars: DataPars[T],
     test_data: ImplementsResponse,
     preds: Vtsts,
     dropna: bool = False,
+    delay_embedding_alignment: DelayEmbeddingAlignment | None = "end",
 ) -> SkillScores:
     """Compute NRMSE and ACC skill scores over the prediction ensemble."""
+    match delay_embedding_alignment:
+        case "end":
+            i0 = data_pars.delay_embedding_end
+        case "center":
+            i0 = data_pars.delay_embedding_center
+        case "start":
+            i0 = data_pars.delay_embedding_origin
+        case None:
+            i0 = 0
     num_pred_steps = preds.shape[1] - 1
-    i0 = data_pars.delay_embedding_end
     i1 = i0 + num_pred_steps + data_pars.num_samples
+    i1_trunc = min(i1, len(test_data.response))
+    deficit = i1 - i1_trunc
     hankel = typestable_jit(partial(dl.hankel, num_delays=num_pred_steps))
-    fxs_true = hankel(jnp.asarray(test_data.response[i0:i1]))
+    fxs_true = hankel(jnp.asarray(test_data.response[i0:i1_trunc]))
+    if deficit > 0:
+        preds = preds[:-deficit]
+    print(len(preds))
     if dropna:
-        mask = ~jnp.isnan(preds).any(axis=1)
+        mask = ~jnp.isnan(preds).any(axis=1) & ~jnp.isnan(fxs_true).any(axis=1)
         preds = preds[mask]
         fxs_true = fxs_true[mask]
         assert isinstance(fxs_true, Array)
@@ -1342,10 +1703,19 @@ def compute_covariate_skill_scores[T: TimeSampling](
     test_data: ImplementsCovariate,
     ys_pred: Vtsts,
     dropna: bool = False,
+    delay_embedding_alignment: DelayEmbeddingAlignment | None = "end",
 ) -> SkillScores:
     """Compute NRMSE and ACC skill scores over the prediction ensemble."""
+    match delay_embedding_alignment:
+        case "end":
+            i0 = data_pars.delay_embedding_end
+        case "center":
+            i0 = data_pars.delay_embedding_center
+        case "start":
+            i0 = data_pars.delay_embedding_origin
+        case None:
+            i0 = 0
     num_pred_steps = len(ys_pred) - 1
-    i0 = data_pars.delay_embedding_end
     i1 = i0 + num_pred_steps + data_pars.num_samples
     hankel = fun.compose(
         partial(jnp.swapaxes, axis1=0, axis2=1),
@@ -1380,18 +1750,27 @@ def compute_skill_scores[T: TimeSampling](
     preds: Vtsts,
     what: Literal["covariates", "responses"] = "responses",
     dropna: bool = False,
+    delay_embedding_alignment: DelayEmbeddingAlignment = "end",
 ) -> SkillScores:
     """Compute NRMSE and ACC skill scores over the prediction ensemble."""
     match what:
         case "covariates":
             assert isinstance(test_data, ImplementsCovariate)
             scores = compute_covariate_skill_scores(
-                data_pars, test_data, preds, dropna=dropna
+                data_pars,
+                test_data,
+                preds,
+                dropna=dropna,
+                delay_embedding_alignment=delay_embedding_alignment,
             )
         case "responses":
             assert isinstance(test_data, ImplementsResponse)
             scores = compute_response_skill_scores(
-                data_pars, test_data, preds, dropna=dropna
+                data_pars,
+                test_data,
+                preds,
+                dropna=dropna,
+                delay_embedding_alignment=delay_embedding_alignment,
             )
     return scores
 
@@ -1756,15 +2135,12 @@ def make_kernel_evecs_plotter[T: TimeSampling](
 
     @typestable_jit
     def efunc(
-        _train_data: Data,
-        _kernel_eigen: KernelEigen,
-        _test_data: Data,
-        j: Idx,
+        train_dat: Data, kernel_eig: KernelEigen, test_dat: Data, j: Idx
     ) -> Vtst:
         assert impl_kernel_basis is not None
         assert impl_l2_tst is not None
-        l2y_tst = impl_l2_tst(_test_data)
-        eigenbasis = impl_kernel_basis(_train_data, _kernel_eigen)
+        l2y_tst = impl_l2_tst(test_dat)
+        eigenbasis = impl_kernel_basis(train_dat, kernel_eig)
         return l2y_tst.incl(eigenbasis.fn(j))
 
     if plt.fignum_exists(i_fig):
@@ -1878,6 +2254,34 @@ def make_kernel_evecs_plotter[T: TimeSampling](
     return fig, plot_eig
 
 
+def default_koopman_evec_title_formatter(k: int) -> str:
+    """Default Koopman eigenvector title formatter."""
+    return f"Eigenfunction $\\zeta_{{{k}}}$"
+
+
+def make_koopman_evec_title_formatter(
+    koopman_mode_family_pars: Mapping[str, ModeFamilyPars] | None = None,
+) -> Callable[[int], str]:
+    """Make Koopman eigenvector title formatter from mode families."""
+
+    def title_formatter(j: int) -> str:
+        title = default_koopman_evec_title_formatter(j)
+        if koopman_mode_family_pars is not None:
+            mode_title = next(
+                (
+                    v.name
+                    for v in koopman_mode_family_pars.values()
+                    if v.idx[0] == j
+                ),
+                None,
+            )
+            if mode_title is not None:
+                title = title + f" \u2013 {mode_title}"
+        return title
+
+    return title_formatter
+
+
 def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
     pars: tuple[DataPars[T], KernelPars, KoopmanPars],
     c_l: L2VectorAlgebra[tuple[L], D],
@@ -1892,27 +2296,23 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
     test_data: Data | NPData | None = None,
     test_shardings: NamedSharding | Device | None = None,
     kernel: Callable[[Yd, Yd], R] | Callable[[Data, Yd, Yd], R] | None = None,
+    time_series_plots: Collection[Literal["real", "imag", "abs"]] = [
+        "real",
+        "imag",
+    ],
     delay_plot_mode: Literal["backward", "central"] = "backward",
     plt_date_range: tuple[str, str] | None = None,
     plt_date_range_tst: tuple[str, str] | None = None,
     plt_step: int = 1,
     plt_step_tst: int = 1,
+    title_formatter: Callable[
+        [int], str
+    ] = default_koopman_evec_title_formatter,
+    figsize_scaling_factor: float = 1,
     i_fig: int = 1,
 ) -> tuple[Figure, Callable[[int], None]]:
     """Make plotting function for Koopman eigenfunctions."""
     data_pars, kernel_pars, koopman_pars = pars
-    # match koopman_pars.which_eigs_galerkin:
-    #     case int():
-    #         which_kernel_eigs = koopman_pars.which_eigs_galerkin + 1
-    #     case tuple():
-    #         which_kernel_eigs = [0] + list(
-    #             range(
-    #                 koopman_pars.which_eigs_galerkin[0],
-    #                 koopman_pars.which_eigs_galerkin[1] + 1,
-    #             )
-    #         )
-    #     case list():
-    #         which_kernel_eigs = [0] + koopman_pars.which_eigs_galerkin
     if kernel is not None:
         impl_kernel_basis = knl.make_data_driven_eigenbasis(
             kernel_pars, impl_l2, kernel, koopman_pars.which_kernel_eigs
@@ -1925,18 +2325,16 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
 
     @typestable_jit
     def efunc(
-        _train_data: Data,
-        _kernel_eigen: KernelEigen,
-        _koopman_eigen: KoopmanEigen,
-        _test_data: Data,
+        train_dat: Data,
+        kernel_eig: KernelEigen,
+        koopman_eig: KoopmanEigen,
+        test_dat: Data,
         j: Idx,
     ) -> Vtst:
         assert impl_koopman_basis is not None
         assert impl_l2_tst is not None
-        eigenbasis = impl_koopman_basis(
-            _train_data, _kernel_eigen, _koopman_eigen
-        )
-        l2y_tst = impl_l2_tst(_test_data)
+        eigenbasis = impl_koopman_basis(train_dat, kernel_eig, koopman_eig)
+        l2y_tst = impl_l2_tst(test_dat)
         return l2y_tst.incl(eigenbasis.fn(j))
 
     if plt.fignum_exists(i_fig):
@@ -1944,21 +2342,20 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
     axs: Sequence[Axes]
     axs_tst: Sequence[Axes] | None
     if test_data_pars is not None:
-        figsize = plt.rcParams["figure.figsize"]
         fig, (axs, axs_tst) = plt.subplots(
             2,
-            2,
+            3,
             num=i_fig,
-            figsize=(1.75 * figsize[0], 1.75 * figsize[1]),
-            constrained_layout=True,
+            figsize=tuple(figsize_scaling_factor * 1.5 * mpf.figaspect(0.6)),
+            layout="constrained",
         )
     else:
         fig, axs = plt.subplots(
             1,
-            2,
+            3,
             num=i_fig,
-            figsize=tuple(mpf.figaspect(0.5)),
-            constrained_layout=True,
+            figsize=tuple(figsize_scaling_factor * mpf.figaspect(0.35)),
+            layout="constrained",
         )
         axs_tst = None
     match delay_plot_mode:
@@ -1982,7 +2379,7 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
             case "backward":
                 i0_dl_tst = test_data_pars.delay_embedding_end
             case "central":
-                i0_dl_tst = data_pars.delay_embedding_center
+                i0_dl_tst = test_data_pars.delay_embedding_center
         if plt_date_range_tst is not None:
             i0_tst = test_data_pars.to_datetime_index().get_loc(
                 plt_date_range_tst[0]
@@ -2058,24 +2455,58 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
         ax.plot(evec.real[j0:j1:plt_step], evec.imag[j0:j1:plt_step], "-")
         ax.set_xlabel(f"$\\mathrm{{Re}}\\zeta_{{{k}}}$")
         ax.set_ylabel(f"$\\mathrm{{Im}}\\zeta_{{{k}}}$")
+        ax.grid()
+        ax.set_title(title_formatter(k))
+
+        ax = axs[1]
+        if "real" in time_series_plots:
+            ax.plot(
+                data_pars.to_datetime_index()[i0:i1:plt_step],
+                evec.real[j0:j1:plt_step],
+                "-",
+                label=f"$\\mathrm{{Re}}\\zeta_{{{k}}}$",
+            )
+        if "imag" in time_series_plots:
+            ax.plot(
+                data_pars.to_datetime_index()[i0:i1:plt_step],
+                evec.imag[j0:j1:plt_step],
+                "-",
+                label=f"$\\mathrm{{Im}}\\zeta_{{{k}}}$",
+            )
+        if "abs" in time_series_plots:
+            ax.plot(
+                data_pars.to_datetime_index()[i0:i1:plt_step],
+                jnp.abs(evec[j0:j1:plt_step].real),
+                "-",
+                label=f"$|\\mathrm{{Re}}\\zeta_{{{k}}}|$",
+            )
         ax.set_title(
             f"Eigenfrequency $\\nu_{{{k}}} = {efreq: .3f}$ {efreq_str}"
         )
         ax.grid()
+        ax.legend()
 
-        ax = axs[1]
+        ax = axs[2]
+        if "abs" in time_series_plots:
+            ax.plot(
+                data_pars.to_datetime_index()[i0:i1:plt_step],
+                jnp.abs(evec[j0:j1:plt_step].real),
+                "-",
+                label=f"$|\\mathrm{{Re}}\\zeta_{{{k}}}|$",
+            )
+            ax.plot(
+                data_pars.to_datetime_index()[i0:i1:plt_step],
+                jnp.abs(evec[j0:j1:plt_step].imag),
+                "-",
+                label=f"$|\\mathrm{{Im}}\\zeta_{{{k}}}|$",
+            )
         ax.plot(
             data_pars.to_datetime_index()[i0:i1:plt_step],
-            evec.real[j0:j1:plt_step],
+            jnp.abs(evec[j0:j1:plt_step]),
             "-",
-            label=f"$\\mathrm{{Re}}\\zeta_{{{k}}}$",
+            label=f"$|\\zeta_{{{k}}}|$",
         )
-        ax.plot(
-            data_pars.to_datetime_index()[i0:i1:plt_step],
-            evec.imag[j0:j1:plt_step],
-            "-",
-            label=f"$\\mathrm{{Im}}\\zeta_{{{k}}}$",
-        )
+        ax.set_ylim(bottom=0)
         ax.set_title(f"Eigenperiod $T_{{{k}}} = {eperiod: .3f}$ {eperiod_str}")
         ax.grid()
         ax.legend()
@@ -2096,20 +2527,62 @@ def make_koopman_evecs_plotter[T: TimeSampling, D: DTypeLike, L: int](
             ax.grid()
 
             ax = axs_tst[1]
+            if "real" in time_series_plots:
+                ax.plot(
+                    test_data_pars.to_datetime_index()[
+                        i0_tst:i1_tst:plt_step_tst
+                    ],
+                    evec_tst.real[j0_tst:j1_tst:plt_step_tst],
+                    "-",
+                    label=f"$\\mathrm{{Re}}\\zeta_{{{k}}}$",
+                )
+            if "imag" in time_series_plots:
+                ax.plot(
+                    test_data_pars.to_datetime_index()[
+                        i0_tst:i1_tst:plt_step_tst
+                    ],
+                    evec_tst.imag[j0_tst:j1_tst:plt_step_tst],
+                    "-",
+                    label=f"$\\mathrm{{Im}}\\zeta_{{{k}}}$",
+                )
+            if "abs" in time_series_plots:
+                ax.plot(
+                    test_data_pars.to_datetime_index()[
+                        i0_tst:i1_tst:plt_step_tst
+                    ],
+                    jnp.abs(evec_tst)[j0_tst:j1_tst:plt_step_tst],
+                    "-",
+                    label=f"$|\\zeta_{{{k}}}|$",
+                )
+            ax.grid()
+            # ax.legend()
+
+            ax = axs_tst[2]
+            if "abs" in time_series_plots:
+                ax.plot(
+                    test_data_pars.to_datetime_index()[
+                        i0_tst:i1_tst:plt_step_tst
+                    ],
+                    jnp.abs(evec_tst.real)[j0_tst:j1_tst:plt_step_tst],
+                    "-",
+                    label=f"$|\\mathrm{{Re}}\\zeta_{{{k}}}|$",
+                )
+                ax.plot(
+                    test_data_pars.to_datetime_index()[
+                        i0_tst:i1_tst:plt_step_tst
+                    ],
+                    jnp.abs(evec_tst.imag)[j0_tst:j1_tst:plt_step_tst],
+                    "-",
+                    label=f"$|\\mathrm{{Im}}\\zeta_{{{k}}}|$",
+                )
             ax.plot(
                 test_data_pars.to_datetime_index()[i0_tst:i1_tst:plt_step_tst],
-                evec_tst.real[j0_tst:j1_tst:plt_step_tst],
+                jnp.abs(evec_tst)[j0_tst:j1_tst:plt_step_tst],
                 "-",
-                label=f"$\\mathrm{{Re}}\\zeta_{{{k}}}$",
-            )
-            ax.plot(
-                test_data_pars.to_datetime_index()[i0_tst:i1_tst:plt_step_tst],
-                evec_tst.imag[j0_tst:j1_tst:plt_step_tst],
-                "-",
-                label=f"$\\mathrm{{Im}}\\zeta_{{{k}}}$",
+                label=f"$|\\zeta_{{{k}}}|$",
             )
             ax.grid()
-            ax.legend()
+            ax.set_ylim(bottom=0)
 
     return fig, plot_eig
 
@@ -2306,30 +2779,54 @@ def make_eeof_evecs_plotter[T: TimeSampling](
     return fig, plot_eig
 
 
+# TODO: Consider passing the response data directly rather than in test_data.
 def make_running_pred_plotter[T: TimeSampling](
     test_data_pars: DataPars[T],
     test_data: ImplementsResponse,
     preds: Vtsts,
     plt_date_range_tst: tuple[str, str] | None = None,
     plt_step_tst: int = 1,
+    delay_embedding_alignment: Literal["center", "end"] = "end",
+    var_label: str | None = None,
     i_fig: int = 1,
 ) -> tuple[Figure, F[int, None]]:
     """Make plotting function for prediction over different lead times."""
+    complex_plot = np.iscomplexobj(test_data.response)
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
+    if complex_plot:
+        fig, axss = plt.subplots(
+            2,
+            3,
+            num=i_fig,
+            figsize=tuple(1.5 * mpf.figaspect(0.6)),
+            constrained_layout=True,
+            sharex=True,
+        )
+    else:
+        fig, axss = plt.subplots(
+            2,
+            1,
+            num=i_fig,
+            figsize=tuple(mpf.figaspect(0.6)),
+            constrained_layout=True,
+            sharex=True,
+            squeeze=False,
+        )
     axs: Sequence[Axes]
-    fig, axs = plt.subplots(
-        1,
-        2,
-        num=i_fig,
-        figsize=tuple(mpf.figaspect(0.5)),
-        constrained_layout=True,
-    )
+    axse: Sequence[Axes]
+    axs, axse = axss
+    if var_label is None:
+        var_label = str(test_data_pars.response.specs)
 
     # In what follows, i0 and i1 represent time indices in test_data.
     # j0 and j1 represent time indices in preds
     num_total_tst_samples = len(test_data.response)
-    i0_dl = test_data_pars.delay_embedding_end
+    match delay_embedding_alignment:
+        case "center":
+            delay_embedding_offset = test_data_pars.delay_embedding_center
+        case "end":
+            delay_embedding_offset = test_data_pars.delay_embedding_end
     if plt_date_range_tst is not None:
         match test_data_pars.time_sampling:
             case "daily":
@@ -2347,13 +2844,18 @@ def make_running_pred_plotter[T: TimeSampling](
             freq=freq_str,
         )
         num_plt_tst = len(plt_periods_tst)
-        i0 = i0_dl + len(i0_periods)
+        i0 = delay_embedding_offset + len(i0_periods)
     else:
         num_plt_tst = test_data_pars.num_samples
-        i0 = i0_dl
+        i0 = delay_embedding_offset
     i1 = i0 + num_plt_tst
-    j0 = i0 - test_data_pars.delay_embedding_end
+    j0 = i0 - delay_embedding_offset
     j1 = j0 + num_plt_tst
+    match test_data_pars.time_sampling:
+        case "daily":
+            timestep_str = "days"
+        case "monthly":
+            timestep_str = "months"
 
     def plot_pred(i_step: int):
         i0_pred = i0 + i_step
@@ -2366,18 +2868,13 @@ def make_running_pred_plotter[T: TimeSampling](
             preds[j0:j1_trunc, i_step]
             - test_data.response[i0_pred:i1_pred_trunc]
         )
-        for ax in axs:
+        for ax in np.ravel(axss):
             ax.cla()
 
         ax = axs[0]
-        match test_data_pars.time_sampling:
-            case "daily":
-                timestep_str = "days"
-            case "monthly":
-                timestep_str = "months"
         ax.plot(
             test_data_pars.to_datetime_index()[i0:i1_pred_trunc:plt_step_tst],
-            test_data.response[i0:i1_pred_trunc:plt_step_tst],
+            test_data.response[i0:i1_pred_trunc:plt_step_tst].real,
             "-",
             label="True",
         )
@@ -2385,27 +2882,97 @@ def make_running_pred_plotter[T: TimeSampling](
             test_data_pars.to_datetime_index(num_after=i_step)[
                 i0_pred:i1_pred:plt_step_tst
             ],
-            preds[j0:j1:plt_step_tst, i_step],
+            preds[j0:j1:plt_step_tst, i_step].real,
             "-",
             label="Prediction",
         )
         ax.set_xlabel("Verification time")
         ax.grid(True)
         ax.legend()
-        ax.set_ylabel(str(test_data_pars.response.specs))
-        ax.set_title(f"Prediction; lead time = {i_step} {timestep_str}")
+        ax.set_ylabel(var_label)
+        if complex_plot:
+            ax.set_title(f"Lead time = {i_step} {timestep_str}")
+        else:
+            ax.set_title(f"Real; lead time = {i_step} {timestep_str}")
 
-        ax = axs[1]
+        ax = axse[0]
         ax.plot(
             test_data_pars.to_datetime_index()[
                 i0_pred:i1_pred_trunc:plt_step_tst
             ],
-            err[::plt_step_tst],
+            err[::plt_step_tst].real,
             "-",
         )
         ax.set_xlabel("Verification time")
-        ax.set_title("Error")
+        ax.set_ylabel("Error")
         ax.grid(True)
+
+        if complex_plot:
+            err_ampl = np.abs(preds[j0:j1_trunc, i_step]) - np.abs(
+                test_data.response[i0_pred:i1_pred_trunc]
+            )
+            ax = axs[1]
+            ax.plot(
+                test_data_pars.to_datetime_index()[
+                    i0:i1_pred_trunc:plt_step_tst
+                ],
+                test_data.response[i0:i1_pred_trunc:plt_step_tst].imag,
+                "-",
+                label="True",
+            )
+            ax.plot(
+                test_data_pars.to_datetime_index(num_after=i_step)[
+                    i0_pred:i1_pred:plt_step_tst
+                ],
+                preds[j0:j1:plt_step_tst, i_step].imag,
+                "-",
+                label="Prediction",
+            )
+            ax.grid(True)
+            ax.set_title("Imaginary")
+
+            ax = axse[1]
+            ax.plot(
+                test_data_pars.to_datetime_index()[
+                    i0_pred:i1_pred_trunc:plt_step_tst
+                ],
+                err[::plt_step_tst].imag,
+                "-",
+            )
+            ax.set_xlabel("Verification time")
+            ax.grid(True)
+
+            ax = axs[2]
+            ax.plot(
+                test_data_pars.to_datetime_index()[
+                    i0:i1_pred_trunc:plt_step_tst
+                ],
+                np.abs(test_data.response[i0:i1_pred_trunc:plt_step_tst]),
+                "-",
+                label="True",
+            )
+            ax.plot(
+                test_data_pars.to_datetime_index(num_after=i_step)[
+                    i0_pred:i1_pred:plt_step_tst
+                ],
+                np.abs(preds[j0:j1:plt_step_tst, i_step]),
+                "-",
+                label="Prediction",
+            )
+            ax.grid(True)
+            ax.set_ylim(bottom=0)
+            ax.set_title("Modulus")
+
+            ax = axse[2]
+            ax.plot(
+                test_data_pars.to_datetime_index()[
+                    i0_pred:i1_pred_trunc:plt_step_tst
+                ],
+                err_ampl[::plt_step_tst],
+                "-",
+            )
+            ax.set_xlabel("Verification time")
+            ax.grid(True)
 
     return fig, plot_pred
 
@@ -2414,15 +2981,38 @@ def make_pred_timeseries_plotter[T: TimeSampling](
     test_data_pars: DataPars[T],
     test_data: ImplementsResponse,
     preds: Vtsts,
+    delay_embedding_alignment: Literal["center", "end"] = "end",
+    var_label: str | None | DEFAULT = DEFAULT,
     i_fig: int = 1,
 ) -> tuple[Figure, F[int, None]]:
     """Make plotting function over different initial conditions."""
+    complex_plot = np.iscomplexobj(test_data.response)
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
-    fig, ax = plt.subplots(num=i_fig, constrained_layout=True)
+    axs: Sequence[Axes]
+    if complex_plot:
+        fig, axs = plt.subplots(
+            1,
+            3,
+            num=i_fig,
+            figsize=tuple(1.5 * mpf.figaspect(0.35)),
+            constrained_layout=True,
+            sharex=True,
+        )
+    else:
+        fig, ax = plt.subplots(num=i_fig, constrained_layout=True)
+        axs = np.array([ax])
+    if var_label is DEFAULT:
+        var_label = str(test_data_pars.response.specs)
+
     num_total_tst_samples = len(test_data.response)
     num_pred_steps = preds.shape[1] - 1
-    ts = jnp.arange(num_pred_steps + 1)
+    ts = np.arange(num_pred_steps + 1)
+    match delay_embedding_alignment:
+        case "center":
+            delay_embedding_offset = test_data_pars.delay_embedding_center
+        case "end":
+            delay_embedding_offset = test_data_pars.delay_embedding_end
     match test_data_pars.time_sampling:
         case "daily":
             timestep_str = "days"
@@ -2430,29 +3020,70 @@ def make_pred_timeseries_plotter[T: TimeSampling](
             timestep_str = "months"
 
     def plot_pred(i_init: int):
-        i0_tst = test_data_pars.delay_embedding_end + i_init
+        i0_tst = delay_embedding_offset + i_init
         i1_tst = i0_tst + num_pred_steps + 1
         i1_tst_trunc = min(i1_tst, num_total_tst_samples)
         num_plt_tst = i1_tst_trunc - i0_tst
         init_timestamp = test_data_pars.to_datetime_index()[i0_tst]
-        ax.cla()
+        for ax in axs:
+            ax.cla()
+
+        ax = axs[0]
         ax.plot(
             ts[:num_plt_tst],
-            test_data.response[i0_tst:i1_tst_trunc],
+            test_data.response[i0_tst:i1_tst_trunc].real,
             "o-",
             label="True",
         )
-        ax.plot(ts, preds[i_init, :], "o-", label="Prediction")
+        ax.plot(ts, preds[i_init, :].real, "o-", label="Prediction")
         ax.grid()
         ax.legend()
+        if var_label is not None:
+            ax.set_ylabel(var_label)
         ax.set_xlabel(f"Lead time ({timestep_str})")
-        ax.set_title(f"Initialization time = {init_timestamp}")
+        if complex_plot:
+            ax.set_title(f"Real; initialization time = {init_timestamp}")
+        else:
+            ax.set_title(f"Initialization time = {init_timestamp}")
+
+        if complex_plot:
+            ax = axs[1]
+            ax.plot(
+                ts[:num_plt_tst],
+                test_data.response[i0_tst:i1_tst_trunc].imag,
+                "o-",
+                label="True",
+            )
+            ax.plot(ts, preds[i_init, :].imag, "o-", label="Prediction")
+            ax.grid()
+            if var_label is not None:
+                ax.set_ylabel(var_label)
+            ax.set_xlabel(f"Lead time ({timestep_str})")
+            ax.set_title("Imaginary")
+
+            ax = axs[2]
+            ax.plot(
+                ts[:num_plt_tst],
+                np.abs(test_data.response[i0_tst:i1_tst_trunc]),
+                "o-",
+                label="True",
+            )
+            ax.plot(ts, np.abs(preds[i_init, :]), "o-", label="Prediction")
+            ax.grid()
+            if var_label is not None:
+                ax.set_ylabel(var_label)
+            ax.set_xlabel(f"Lead time ({timestep_str})")
+            ax.set_ylim(bottom=0)
+            ax.set_title("Modulus")
 
     return fig, plot_pred
 
 
 def plot_forecast_skill_scores[T: TimeSampling](
-    data_pars: DataPars[T], scores: SkillScores, i_fig: int = 1
+    data_pars: DataPars[T],
+    scores: SkillScores,
+    var_label: str | None | DEFAULT = DEFAULT,
+    i_fig: int = 1,
 ) -> Figure:
     """Plot NRMSE and ACC versus forecast lead time."""
     if plt.fignum_exists(i_fig):
@@ -2460,24 +3091,31 @@ def plot_forecast_skill_scores[T: TimeSampling](
     fig, axs = plt.subplots(
         2, 1, num=i_fig, constrained_layout=True, sharex=True
     )
-    labels = ("NRMSE", "Anomaly correlation")
+    if var_label is DEFAULT:
+        var_label = str(data_pars.response.specs)
     num_pred_steps = len(scores["nrmses"]) - 1
-    ts = jnp.arange(num_pred_steps + 1)
+    ts = np.arange(num_pred_steps + 1)
     match data_pars.time_sampling:
         case "daily":
             timestep_str = "days"
         case "monthly":
             timestep_str = "months"
-    for ax, score, label in zip(
-        axs, (scores["nrmses"], scores["accs"]), labels
-    ):
-        ax.plot(ts, score, "o-")
-        ax.grid()
-        if ax.get_subplotspec().is_first_row():
-            ax.set_title(data_pars.response.specs)
-        if ax.get_subplotspec().is_last_row():
-            ax.set_xlabel(f"Lead time ({timestep_str})")
-        ax.set_ylabel(label)
+
+    ax = axs[0]
+    ax.plot(ts, scores["nrmses"])
+    ax.set_ylabel("NRMSE")
+    if var_label is not None:
+        ax.set_title(var_label)
+    ax.grid()
+
+    ax = axs[1]
+    ax.plot(ts, scores["accs"].real, label="Real")
+    ax.grid()
+    ax.set_ylabel("ACC")
+    ax.set_xlabel(f"Lead time ({timestep_str})")
+    if np.iscomplexobj(scores["accs"]):
+        ax.plot(ts, scores["accs"].imag, label="Imag")
+        ax.legend()
     return fig
 
 
@@ -2491,8 +3129,9 @@ def make_2d_mode_plotter_with_leads_real(
     mode_dim: str = "mode",
     lead_dim: str = "lead",
     spatial_dims: tuple[str, str] = ("longitude", "latitude"),
+    suptitle: Mapping[int, str] | None | DEFAULT = DEFAULT,
+    width_per_var: float = 4,
     fig_num: int = 1,
-    width_per_var: float = 4.0,
 ) -> tuple[Figure, Callable[[int], None]]:
     """Make plotting function for 2D modes."""
     match ocean_only_vars:
@@ -2556,7 +3195,10 @@ def make_2d_mode_plotter_with_leads_real(
         column_cbar_axs.append(cax)
 
     def plot_mode(mode_idx: int) -> None:
-        fig.suptitle(f"Mode {mode_idx}", fontsize=14, weight="bold")
+        if suptitle is DEFAULT:
+            fig.suptitle(f"Mode {mode_idx}")
+        elif suptitle is not None:
+            fig.suptitle("suptitle[mode_idx]")
 
         for c, var_name in enumerate(ds):
             full_var_slice = ds[var_name].sel({mode_dim: mode_idx})
@@ -2644,10 +3286,14 @@ def make_2d_mode_plotter_with_leads(
     mode_dim: str = "mode",
     lead_dim: str = "lead",
     spatial_dims: tuple[str, str] = ("longitude", "latitude"),
+    title_formatter: Callable[[int], str] | None | DEFAULT = DEFAULT,
     fig_num: int = 1,
     width_per_var: float = 4.0,
 ) -> tuple[Figure, Callable[[int], None]]:
-    """Make plotting function for 2D modes. Optimized for lazy datasets and handles Complex EOF columns."""
+    """Make plotting function for 2D modes.
+
+    Optimized for lazy datasets and handles Complex EOF columns.
+    """
     match ocean_only_vars:
         case None:
             ocean_only_vars_seq = []
@@ -2663,11 +3309,9 @@ def make_2d_mode_plotter_with_leads(
 
     # Slice first to keep the memory footprint minimal
     ds = ds.sel({lead_dim: leads})
-
-    # Path A: Load only the sliced subset into memory exactly once
     ds = ds.load()
 
-    # Metadata-only check for complex types (safe, fast, and now fully backed by in-memory data)
+    # Metadata-only check for complex types
     is_complex_dict = {
         var_name: np.issubdtype(ds[var_name].dtype, np.complexfloating)
         for var_name in ds
@@ -2718,7 +3362,7 @@ def make_2d_mode_plotter_with_leads(
         subplot_kw={"projection": map_proj},
     )
     fig.subplots_adjust(
-        left=0.08, right=0.95, top=0.88, bottom=0.12, hspace=0.08, wspace=0.05
+        left=0.08, right=0.95, top=1, bottom=0.08, hspace=0.08, wspace=0.05
     )
     fig.canvas.draw()
 
@@ -2729,7 +3373,7 @@ def make_2d_mode_plotter_with_leads(
         bbox = bottom_ax.get_position()
         cbar_pos = [
             bbox.x0 + bbox.width * 0.05,
-            bbox.y0 - 0.07,
+            bbox.y0 - 0.1,
             bbox.width * 0.9,
             0.015,
         ]
@@ -2737,7 +3381,10 @@ def make_2d_mode_plotter_with_leads(
         column_cbar_axs.append(cax)
 
     def plot_mode(mode_idx: int) -> None:
-        fig.suptitle(f"Mode {mode_idx}", fontsize=14, weight="bold")
+        if title_formatter is DEFAULT:
+            fig.suptitle(f"Mode {mode_idx}")
+        elif title_formatter is not None:
+            fig.suptitle(title_formatter(mode_idx))
 
         for var_name in ds:
             full_var_slice = ds[var_name].sel({mode_dim: mode_idx})

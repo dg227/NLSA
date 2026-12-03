@@ -992,7 +992,7 @@ def make_kernel_evecs_plotter[N: int, Ntst: int](
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
     if test_pars is not None:
-        fig = plt.figure(num=i_fig, figsize=tuple(mpf.figaspect(0.5)))
+        fig = plt.figure(num=i_fig, figsize=tuple(mpf.figaspect(0.4)))
         axs = (
             fig.add_subplot(1, 2, 1, projection="3d"),
             fig.add_subplot(1, 2, 2, projection="3d"),
@@ -1046,6 +1046,9 @@ def make_kernel_evecs_plotter[N: int, Ntst: int](
             vmin=-amax,
             vmax=amax,
             cmap="seismic",
+            rasterized=True,
+            edgecolors="none",
+            depthshade=False,
         )
         eta = lapl_evals[j]
         ax.set_xlabel("$x^1$")
@@ -1065,6 +1068,9 @@ def make_kernel_evecs_plotter[N: int, Ntst: int](
                 vmin=-amax,
                 vmax=amax,
                 cmap="seismic",
+                rasterized=True,
+                edgecolors="none",
+                depthshade=False,
             )
             ax_tst.set_xlabel("$x^1$")
             ax_tst.set_ylabel("$x^2$")
@@ -1145,7 +1151,7 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
     if test_pars is not None:
-        fig = plt.figure(num=i_fig, figsize=tuple(1.5 * mpf.figaspect(0.5)))
+        fig = plt.figure(num=i_fig, figsize=tuple(1.5 * mpf.figaspect(0.47)))
         axs = (
             fig.add_subplot(2, 4, 1, projection="3d"),
             fig.add_subplot(2, 4, 2, projection="3d"),
@@ -1168,6 +1174,7 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
         )
         axs_tst = None
     fig.set_layout_engine("constrained")
+
     match delay_plot_mode:
         case "backward":
             i0 = data_pars.delay_embedding_end
@@ -1226,6 +1233,9 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
             vmin=-amax,
             vmax=amax,
             cmap="seismic",
+            rasterized=True,
+            edgecolors="none",
+            depthshade=False,
         )
         ax.set_xlabel("$x^1$")
         ax.set_ylabel("$x^2$")
@@ -1257,6 +1267,7 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
         ax.set_ylabel(f"$\\mathrm{{Im}}\\zeta_{{{j}}}$")
         ax.set_title(f"Frequency $\\omega_{{{j}}} = {evl.imag: .3f}$")
         ax.grid()
+        ax.set_aspect("equal", adjustable="box")
 
         ax = axs[3]
         ax.plot(
@@ -1307,6 +1318,9 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
                 vmin=-amax,
                 vmax=amax,
                 cmap="seismic",
+                rasterized=True,
+                edgecolors="none",
+                depthshade=False,
             )
             ax.set_xlabel("$x^1$")
             ax.set_ylabel("$x^2$")
@@ -1323,6 +1337,7 @@ def make_koopman_evecs_plotter[N: int, Ntst: int, D: DTypeLike, L: int](
             ax.set_xlabel(f"$\\mathrm{{Re}}\\zeta_{{{j}}}$")
             ax.set_ylabel(f"$\\mathrm{{Im}}\\zeta_{{{j}}}$")
             ax.grid()
+            ax.set_aspect("equal", adjustable="box")
 
             ax = axs_tst[3]
             ax.plot(

@@ -39,7 +39,7 @@ class NamedSharder[N: tuple[int, ...], AxisNames: str]:
             case tuple():
                 _axis_types = self.axis_types
         mesh = jax.make_mesh(
-            axis_shapes=self.shape,
+            axis_sizes=self.shape,
             axis_names=self.axis_names,
             axis_types=_axis_types,
             devices=devices,

@@ -563,7 +563,7 @@ def plot_operator_matrix(
     """Plot heatmap of matrices used in Koopman operator problems."""
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
-    fig, ax = plt.subplots(num=i_fig, constrained_layout=True)
+    fig, ax = plt.subplots(num=i_fig, layout="constrained")
     sns.heatmap(
         np.asarray(op_mat), ax=ax, cmap="seismic", center=0, robust=False
     )
@@ -583,7 +583,7 @@ def plot_generator_spectrum(
     """Plot spectrum of Koopman generator."""
     if plt.fignum_exists(i_fig):
         plt.close(i_fig)
-    fig, ax = plt.subplots(num=i_fig, constrained_layout=True)
+    fig, ax = plt.subplots(num=i_fig, layout="constrained")
     gen_evals = np.asarray(koopman_eigen.gen_evals)
     engys = np.asarray(koopman_eigen.engys)
     if num_eigs_plt is None:
@@ -603,4 +603,24 @@ def plot_generator_spectrum(
     ax.set_ylabel(f"Eigenfrequency {frequency_symbol}{units_str}")
     cb.set_label("$j$")
     ax.grid(True)
+    return fig
+
+
+def plot_koopman_expansion_coeffs(
+    coeffs: ArrayLike,
+    i_fig: int = 1,
+    title: str | None = None,
+) -> Figure:
+    """Plot heatmap of KAF response coefficients."""
+    indices = np.arange(len(np.asarray(coeffs)))
+    magnitudes = np.abs(coeffs)
+    if plt.fignum_exists(i_fig):
+        plt.close(i_fig)
+    fig, ax = plt.subplots(num=i_fig, layout="constrained")
+    ax.bar(indices, magnitudes)
+    ax.grid(axis="y")
+    ax.set_xlabel(r"Eigenfunction index $i$")
+    ax.set_xticks(indices)
+    if title is not None:
+        ax.set_title(title)
     return fig

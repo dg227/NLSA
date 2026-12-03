@@ -62,7 +62,9 @@ def make_von_mises_density(
 def normalized_rmse(xs_true: Xs, xs_pred: Xs) -> R:
     """Compute normalized root mean square error."""
     num_true = len(xs_true)
-    nmse = jnp.sum((xs_true - xs_pred[:num_true]) ** 2) / jnp.sum(xs_true**2)
+    nmse = jnp.sum(jnp.abs(xs_true - xs_pred[:num_true]) ** 2) / jnp.sum(
+        jnp.abs(xs_true) ** 2
+    )
     return jnp.sqrt(nmse)
 
 
@@ -71,9 +73,11 @@ def anomaly_correlation_coefficient(xs_true: Xs, xs_pred: Xs) -> R:
     num_true = len(xs_true)
     anom_true = xs_true - jnp.mean(xs_true)
     anom_pred = xs_pred[:num_true] - jnp.mean(xs_pred[:num_true])
-    sqnorm_true = jnp.sum(anom_true**2)
-    sqnorm_pred = jnp.sum(anom_pred**2)
-    return jnp.sum(anom_true * anom_pred) / jnp.sqrt(sqnorm_true * sqnorm_pred)
+    sqnorm_true = jnp.sum(jnp.abs(anom_true) ** 2)
+    sqnorm_pred = jnp.sum(jnp.abs(anom_pred) ** 2)
+    return jnp.sum(jnp.conj(anom_true) * anom_pred) / jnp.sqrt(
+        sqnorm_true * sqnorm_pred
+    )
 
 
 def lagged_cross_correlation(

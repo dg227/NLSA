@@ -75,6 +75,9 @@ class JaxEnv:
     xla_mem_fraction: str | None = None
     """Preallocated memory fraction on accelerators."""
 
+    xla_gpu_autotune_level: Literal[0, 1, 2, 3, 4] = 4
+    """XLA autotune level."""
+
     real_dtype: DTypeLike = jnp.float32
     """DType for real numbers."""
 
@@ -106,6 +109,7 @@ class JaxEnv:
             "CPU device": self.device_cpu,
             "GPU/TPU devices": self.devices,
             "XLA_MEM_FRACTION": self.xla_mem_fraction,
+            "XLA autotune level": self.xla_gpu_autotune_level,
             "Real dtype": self.real_dtype,
             "Complex dtype": self.complex_dtype,
             "Cache dir": self.cache_dir,
@@ -120,12 +124,22 @@ def initialize_jax(
     idx_cpu: int | None = None,
     idx_gpu: int | None | Sequence[int] = None,
     xla_mem_fraction: str | None = None,
+    xla_gpu_autotune_level: Literal[0, 1, 2, 3, 4] = 4,
     fp: Literal["f32", "f64"] = "f32",
     cache_dir: str | Path | None = None,
 ) -> JaxEnv:
     """Initialize JAX environment."""
     if xla_mem_fraction is not None:
         os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = xla_mem_fraction
+    xla_flags: list[str] = []
+    if xla_gpu_autotune_level != 4:
+        xla_flags.append(f"--xla_gpu_autotune_level={xla_gpu_autotune_level}")
+    if xla_flags:
+        existing_flags = os.environ.get("XLA_FLAGS", "")
+        combined_flags = f"{existing_flags} {' '.join(xla_flags)}".strip()
+        os.environ["XLA_FLAGS"] = combined_flags
+        print(os.environ.get("XLA_FLAGS", "NOT SET"))
+        print(f"Current XLA_FLAGS: {xla_flags}")
     if idx_cpu is not None:
         device_cpu = jax.devices("cpu")[idx_cpu]
     else:
@@ -148,19 +162,26 @@ def initialize_jax(
             complex_dtype = jnp.complex128
     match cache_dir:
         case None:
-            _cache_dir = None
+            cache_dir = None
         case str():
-            _cache_dir = Path.cwd() / Path(cache_dir)
+            cache_dir = Path.cwd() / Path(cache_dir)
         case Path():
-            _cache_dir = cache_dir
+            cache_dir = cache_dir
     return JaxEnv(
         device_cpu=device_cpu,
         devices=devices,
         xla_mem_fraction=xla_mem_fraction,
+        xla_gpu_autotune_level=xla_gpu_autotune_level,
         real_dtype=real_dtype,
         complex_dtype=complex_dtype,
-        cache_dir=_cache_dir,
+        cache_dir=cache_dir,
     )
+
+
+def initialize_matplotlib(backend: Literal["Agg"] | None = None) -> None:
+    """Initialize matplolib library."""
+    if backend is not None:
+        matplotlib.use(backend)
 
 
 # TODO: Change this to NamedTuple and make generic over the array type.
@@ -189,7 +210,80 @@ def to_skill_scores(
         raise ValueError("Incompatible keys/values") from exc
 
 
-def initialize_matplotlib(backend: Literal["Agg"] | None = None) -> None:
-    """Initialize matplolib library."""
-    if backend is not None:
-        matplotlib.use(backend)
+@dataclass(frozen=True, slots=True)
+class KAFPredPars:
+    """Parameters for kernel analog forecasting."""
+
+    num_steps: int
+    """Number of timesteps for prediction."""
+
+    # TODO: Replace tuple[int, int] by slice[int, int, int].
+    which_eigs: int | tuple[int, int] | list[int]
+    """Kernel eigenfunctions eigenfunctions used in the prediction function."""
+
+    def __str__(self) -> str:
+        """Create string representing prediction parameters."""
+        match self.which_eigs:
+            case int():
+                eigs_str = "-".join(map(str, (0, self.which_eigs)))
+            case (_, _):
+                eigs_str = "-".join(map(str, self.which_eigs))
+            case list():
+                eigs_str = "_".join(map(str, self.which_eigs))
+        return "_".join((f"pred{self.num_steps}", "eigs" + eigs_str))
+
+
+@dataclass(frozen=True, slots=True)
+class KoopmanPredPars:
+    """Dataclass containing parameters for prediction using Koopman eigs."""
+
+    dt: float
+    """Prediction timestep."""
+
+    num_steps: int
+    """Number of timesteps for prediction."""
+
+    which_eigs: int | tuple[int, int] | list[int]
+    """Koopman eigenfunctions used in the prediction function."""
+
+    def __str__(self) -> str:
+        """Create string representing prediction parameters."""
+        match self.which_eigs:
+            case int():
+                eigs_str = "-".join(map(str, (0, self.which_eigs)))
+            case (_, _):
+                eigs_str = "-".join(map(str, self.which_eigs))
+            case list():
+                eigs_str = "_".join(map(str, self.which_eigs))
+        return "_".join((f"pred{self.num_steps}", "eigs" + eigs_str))
+
+
+@dataclass(frozen=True, slots=True)
+class KoopmanKAFPredPars:
+    """Parameters for kernel analog forecasting of Koopman eigenfunctions."""
+
+    num_steps: int
+    """Number of timesteps for prediction."""
+
+    idx_koopman_eig: int
+    """Koopman eigenfunction to predict."""
+
+    which_kernel_eigs: int | tuple[int, int] | list[int]
+    """Kernel eigenfunctions used in the prediction function."""
+
+    def __str__(self) -> str:
+        """Create string representing prediction parameters."""
+        match self.which_kernel_eigs:
+            case int():
+                eigs_str = "-".join(map(str, (0, self.which_kernel_eigs)))
+            case (_, _):
+                eigs_str = "-".join(map(str, self.which_kernel_eigs))
+            case list():
+                eigs_str = "_".join(map(str, self.which_kernel_eigs))
+        return "_".join(
+            (
+                f"pred_koop{self.idx_koopman_eig}",
+                f"nsteps{self.num_steps}",
+                "eigs" + eigs_str,
+            )
+        )

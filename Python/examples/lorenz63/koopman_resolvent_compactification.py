@@ -51,7 +51,10 @@ class Experiment(StrEnum):
     """Runs on 40GB A100 GPU using eigsh iterative kernel eigenvalue solver."""
 
     A100_EIGSH_4GPU = auto()
-    """Multi-GPU case using eigsh iterative solver on 4 40GB A100s."""
+    """Runs on 4 40GB A100s using eigsh iterative kernel eigenvalue solver.."""
+
+    H200_EIGSH = auto()
+    """Runs on 140GB H200 using eigsh iterative kernel eigenvalue solver."""
 
     TEST = auto()
     """Test case."""
@@ -73,8 +76,9 @@ type Plots = Literal[
 ]
 
 EXPERIMENT: Experiment = Experiment.TEST
-IDX_GPU: int | Sequence[int] | None = None  # 0
+IDX_GPU: int | Sequence[int] | None = None
 XLA_MEM_FRACTION: str | None = "0.97"
+XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
 JAX_CACHE_DIR: str | None = "jax_cache"
 FP: Literal["f32", "f64"] = "f32"
 CONE_KERNEL: bool = False
@@ -86,16 +90,16 @@ MATPLOTLIB_BACKEND: Literal["Agg"] | None = None
 OUTPUT_DATA_DIR = "examples/lorenz63/data"
 NUM_TABULATE = 40
 NUM_PLT_TST: int | None = None
-GENERATE_DATA_MODE: Literal["calc", "calcsave", "read"] = "calc"
-TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "calc"
-KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
+GENERATE_DATA_MODE: Literal["calc", "calcsave", "read"] = "read"
+TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "read"
+KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "read"
 INTEGRAL_TRANSFORM_MATRIX_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KOOPMAN_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KOOPMAN_RESPONSE_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KOOPMAN_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "calc"
 PLOT_MODE: Literal["save", "show", "saveshow"] | None = "show"
-WHICH_PLOTS: set[Plots] = {"all"}
+WHICH_PLOTS: set[Plots] = {"koopman_eigen"}
 DELAY_PLOT_MODE: Literal["backward", "central"] = "backward"
 KERNEL_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
 KOOPMAN_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
@@ -106,9 +110,10 @@ INITIALIZATION_TIMES_PLT: Sequence[int] | Literal["interactive"] | None = (
 
 jax_env = l63.initialize_jax(
     idx_gpu=IDX_GPU,
-    xla_mem_fraction=XLA_MEM_FRACTION,
-    fp=FP,
     cache_dir=JAX_CACHE_DIR,
+    xla_mem_fraction=XLA_MEM_FRACTION,
+    xla_gpu_autotune_level=XLA_GPU_AUTOTUNE_LEVEL,
+    fp=FP,
 )
 l63.initialize_matplotlib(backend=MATPLOTLIB_BACKEND)
 
@@ -771,6 +776,103 @@ def initialize(
                 train_shardings = TrainShardings()
                 test_shardings = TestShardings()
             shardings = Shardings(train=train_shardings, test=test_shardings)
+        case Experiment.H200_EIGSH:
+            fd_order = 4
+            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
+            common_pars: CommonPars = {
+                "covariate": "xyz",
+                "response": "x",
+                "num_half_delays": 0,
+                "velocity_covariate": True if cone_pars is not None else False,
+                "velocity_fd_order": fd_order
+                if cone_pars is not None
+                else None,
+            }
+            num_pred_steps = 500
+            num_quad = 16_384
+            train_data_pars = DataPars(
+                **common_pars,
+                x0=(1, 1, 1.1),
+                dt=0.01,
+                num_spinup=10_000,
+                num_samples=131_072,
+                num_before=0,
+                num_after=num_quad,
+            )
+            test_data_pars = DataPars(
+                **common_pars,
+                x0=(1, 1, 0.9),
+                dt=0.01,
+                num_spinup=10_000,
+                num_samples=2048,
+                num_before=0,
+                num_after=num_pred_steps,
+            )
+            bw_tune_pars = TunePars(
+                manifold_dim=None,
+                num_bandwidths=128,
+                log10_bandwidth_lims=(-3, 3),
+                bandwidth_scl=1,
+            )
+            if cone_pars is not None:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=1,
+                )
+            else:
+                tune_pars = bw_tune_pars
+            match kernel_normalization:
+                case "diffusion_maps":
+                    kernel_pars = DmKernelPars(
+                        normalization="fokkerplanck",
+                        eigensolver="eigsh",
+                        num_eigs=2048,
+                    )
+                case "bistochastic":
+                    kernel_pars = BsKernelPars(
+                        eigensolver="svds",
+                        num_eigs=2048,
+                    )
+            match integral_transform:
+                case "gauss":
+                    koopman_pars = KoopmanParsTransf(
+                        transform="gauss",
+                        quadrature="simpson",
+                        num_quad=num_quad,
+                        tau=0.2,  # 0.6
+                        bandwidth=4.5,  # 0.75,
+                        dt=train_data_pars.dt,
+                        laplacian_method="log",
+                        smoothing_kernel="exponential",
+                        which_eigs_galerkin=2000,
+                        num_eigs=513,
+                        sort_by="energy",
+                        eval_quad_batch_size=65_536,
+                        quad_batch_size=125,
+                        gram_batch_size=500,
+                    )
+                case "laplace":
+                    koopman_pars = KoopmanParsTransf(
+                        transform="laplace",
+                        quadrature="simpson",
+                        num_quad=num_quad,
+                        tau=0.3,
+                        bandwidth=1,
+                        dt=train_data_pars.dt,
+                        laplacian_method="log",
+                        smoothing_kernel="exponential",
+                        which_eigs_galerkin=1024,
+                        num_eigs=513,
+                        sort_by="energy",
+                        eval_quad_batch_size=8192,
+                        gram_batch_size=1000,
+                    )
+            pred_pars = PredPars(
+                dt=test_data_pars.dt, num_steps=num_pred_steps, which_eigs=129
+            )
+            shardings = Shardings()
 
     train_pars = TrainPars(
         data=train_data_pars,

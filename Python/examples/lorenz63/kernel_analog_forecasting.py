@@ -60,9 +60,10 @@ class Experiment(StrEnum):
     """Test case."""
 
 
-EXPERIMENT: Experiment = Experiment.TEST
-IDX_GPU: int | Sequence[int] | None = None  # 0
+EXPERIMENT: Experiment = Experiment.A100_EIGH
+IDX_GPU: int | Sequence[int] | None = 0
 XLA_MEM_FRACTION: str | None = "0.95"
+XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
 JAX_CACHE_DIR: str | None = "jax_cache"
 FP: Literal["f32", "f64"] = "f32"
 CONE_KERNEL: bool = False
@@ -79,7 +80,7 @@ KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KAF_RESPONSE_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KAF_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "calc"
-PLOT_MODE: Literal["save", "show", "saveshow"] | None = "show"
+PLOT_MODE: Literal["save", "show", "saveshow"] | None = None
 WHICH_PLOTS: set[Plots] = {"all"}
 DELAY_PLOT_MODE: Literal["backward", "central"] = "backward"
 KERNEL_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
@@ -90,9 +91,10 @@ INITIALIZATION_TIMES_PLT: Sequence[int] | Literal["interactive"] | None = (
 
 jax_env = l63.initialize_jax(
     idx_gpu=IDX_GPU,
-    xla_mem_fraction=XLA_MEM_FRACTION,
-    fp=FP,
     cache_dir=JAX_CACHE_DIR,
+    xla_mem_fraction=XLA_MEM_FRACTION,
+    xla_gpu_autotune_level=XLA_GPU_AUTOTUNE_LEVEL,
+    fp=FP,
 )
 l63.initialize_matplotlib(backend=MATPLOTLIB_BACKEND)
 

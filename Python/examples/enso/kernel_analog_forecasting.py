@@ -33,7 +33,6 @@ from nlsa.jax.kernels import (
     DmKernelPars,
     KernelEigen,
     KernelEigenShardings,
-    KernelPars,
     TuneInfo,
     TunePars,
 )
@@ -44,12 +43,15 @@ from nlsa_models.climate import (
     Covariate,
     Climatology,
     DataPars,
+    KAFPredPars,
+    KAFTrainPars,
+    KAFExperimentPars,
     NPData,
     ProjectionPars,
     Response,
     SkillScores,
+    TestPars,
     Time,
-    TimeSampling,
 )
 from pathlib import Path
 from tabulate import tabulate
@@ -74,16 +76,23 @@ type Plots = Literal[
 class Experiment(StrEnum):
     """Experiments provided in this script."""
 
-    NINO34_FROM_ERA5_NINO34SST = auto()
-    """Prediction of the Nino 3.4 index from ERA5 Nino 3.4 SST."""
-
     ELNINO_2027_FROM_ERA5_NINO34SST = auto()
-    """Prediction of the 2026-27 super El Nino from ERA5 Nino 3.4 SST."""
+    """Prediction of the 2026-27 El Nino from ERA5 Nino 3.4 SST."""
+
+    ELNINO_2016_FROM_ERA5_NINO34SST = auto()
+    """Prediction of the 2015-16 El Nino from ERA5 Nino 3.4 SST."""
+
+    ELNINO_1998_FROM_ERA5_NINO34SST = auto()
+    """Prediction of the 1997-98 El Nino from ERA5 Nino 3.4 SST."""
+
+    ELNINO_1998_FROM_ERA5_IPSST = auto()
+    """Prediction of the 1997-98 El Nino from ERA5 Indo-Pacific SST."""
 
 
-EXPERIMENT: Experiment = Experiment.ELNINO_2027_FROM_ERA5_NINO34SST
+EXPERIMENT: Experiment = Experiment.ELNINO_1998_FROM_ERA5_IPSST
 IDX_GPU: int | Sequence[int] | None = 0
 XLA_MEM_FRACTION: str | None = "0.95"
+XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
 JAX_CACHE_DIR: str | None = "jax_cache"
 FP: Literal["f32", "f64"] = "f32"
 CONE_KERNEL: bool = True
@@ -94,7 +103,7 @@ KERNEL_NORMALIZATION: Literal["diffusion_maps", "bistochastic"] = (
 MATPLOTLIB_BACKEND: Literal["Agg"] | None = None
 OUTPUT_DATA_DIR = "examples/enso/data"
 NUM_TABULATE = 40
-EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "read"
+EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "calc"
 TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KERNEL_PROJECTION_MODE: Literal["calc", "calcsave", "read"] = "calc"
@@ -102,7 +111,7 @@ KAF_EXPANSION_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KAF_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "calc"
 PLOT_MODE: Literal["save", "show", "saveshow"] | None = "show"
-WHICH_PLOTS: set[Plots] = {"running_pred", "pred_timeseries", "skill_scores"}
+WHICH_PLOTS: set[Plots] = {"skill_scores"}
 DELAY_PLOT_MODE: Literal["backward", "central"] = "central"
 PLT_DATE_RANGE: tuple[str, str] | None = None
 KERNEL_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
@@ -115,139 +124,12 @@ INITIALIZATION_TIMES_PLT: Sequence[int] | Literal["interactive"] | None = (
 
 jax_env = clim.initialize_jax(
     idx_gpu=IDX_GPU,
+    cache_dir=JAX_CACHE_DIR,
     xla_mem_fraction=XLA_MEM_FRACTION,
+    xla_gpu_autotune_level=XLA_GPU_AUTOTUNE_LEVEL,
     fp=FP,
 )
 clim.initialize_matplotlib(backend=MATPLOTLIB_BACKEND)
-
-
-@dataclass(frozen=True, slots=True)
-class PredPars:
-    """Dataclass containing prediction parameters."""
-
-    dt: int
-    """Prediction timestep."""
-    # WARNING: The current KAF implementation ignores this parameter and
-    # assumes dt=1.
-
-    num_steps: int
-    """Number of timesteps for prediction."""
-
-    # TODO: Replace tuple[int, int] by slice[int, int, int].
-    which_eigs: int | tuple[int, int] | list[int]
-    """Kernel eigenfunctions eigenfunctions used in the prediction function."""
-
-    def __str__(self) -> str:
-        """Create string representing prediction parameters."""
-        match self.which_eigs:
-            case int():
-                eigs_str = "-".join(map(str, (0, self.which_eigs)))
-            case (_, _):
-                eigs_str = "-".join(map(str, self.which_eigs))
-            case list():
-                eigs_str = "_".join(map(str, self.which_eigs))
-        return "_".join((f"pred{self.num_steps}", "eigs" + eigs_str))
-
-
-@dataclass(frozen=True, slots=True)
-class TrainPars[T: TimeSampling]:
-    """Dataclass containing the training parameter values."""
-
-    data: DataPars[T]
-    """Training data parameters."""
-
-    tune: TunePars
-    """Kernel tuning parameters."""
-
-    kernel: KernelPars
-    """Kernel eigendecomposition parameters."""
-
-    pred: PredPars
-    """Prediction parameters."""
-
-    cone: ConePars | None = None
-    """Cone kernel parameters."""
-
-    bw_tune: TunePars | None = None
-    """Tuning parameters for kernel bandwidth function."""
-
-    def __str__(self) -> str:
-        """Create string representation of training parameters."""
-        if self.cone is not None:
-            cone_str = str(self.cone)
-        else:
-            cone_str = ""
-        if self.bw_tune is None:
-            bw_tune_str = ""
-        else:
-            bw_tune_str = str(self.bw_tune)
-        return "_".join(
-            filter(
-                None,
-                (
-                    str(self.data),
-                    str(self.tune),
-                    bw_tune_str,
-                    cone_str,
-                    str(self.kernel),
-                    str(self.pred),
-                ),
-            )
-        )
-
-    # TODO: Complete this
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a TrainPars object."""
-        tables = [self.data.tabulate(name="Training data", show=show)]
-        return "".join(tables)
-
-
-@dataclass(frozen=True, slots=True)
-class TestPars[T: TimeSampling]:
-    """Dataclass containing test parameter values."""
-
-    num_pred_steps: int
-    """Number of prediction steps."""
-
-    data: DataPars[T]
-    """Test data parameters."""
-
-    # TODO: Complete this
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a TestPars object."""
-        tables = (
-            self.data.tabulate(name="Test data", show=show),
-            tabulate([{"Number of prediction steps": self.num_pred_steps}]),
-        )
-
-        return "".join(tables)
-
-
-@dataclass(frozen=True, slots=True)
-class Pars[T: TimeSampling]:
-    """Dataclass containing the parameter values used in this example."""
-
-    train: TrainPars[T]
-    """Training parameters."""
-
-    test: TestPars[T]
-    """Test parameters."""
-
-    kernel_projection: ProjectionPars[T] | None = None
-    """Projection parameters."""
-
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a Pars object."""
-        if self.kernel_projection is not None:
-            kernel_proj_tab = self.kernel_projection.tabulate(show=show)
-        else:
-            kernel_proj_tab = None
-        tables = (
-            self.train.tabulate(show=show),
-            self.test.tabulate(show=show),
-            kernel_proj_tab,
-        )
-        return "".join(filter(None, tables))
 
 
 class CommonPars(TypedDict):
@@ -256,7 +138,6 @@ class CommonPars(TypedDict):
     num_half_delays: int
     velocity_covariate: bool
     velocity_fd_order: Literal[2, 4, 6, 8] | None
-    num_before: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,199 +174,9 @@ def from_experiment(
     experiment: Experiment,
     cone_kernel: bool,
     kernel_normalization: Literal["diffusion_maps", "bistochastic"],
-) -> tuple[Pars[Literal["monthly"]], Shardings]:
+) -> tuple[KAFExperimentPars[Literal["monthly"]], Shardings]:
     """Prepare parameters and shardings for the numerical experiment."""
     match experiment:
-        case Experiment.NINO34_FROM_ERA5_NINO34SST:
-            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
-            era5_io = era5.IO(
-                input_path="/storage/data/era5/monthly_1940-2025_nc",
-                file_format="nc",
-            )
-            time_sampling = "monthly"
-            fd_order = 4
-            num_pred_steps = 24
-            train_date_range = ("1940-01-01", "2019-12-31")
-            test_date_range = ("2018-01-01", "2025-12-31")
-            common_pars: CommonPars = {
-                "num_half_delays": 6,
-                "velocity_covariate": True if cone_pars is not None else False,
-                "velocity_fd_order": fd_order
-                if cone_pars is not None
-                else None,
-                "num_before": 0,
-            }
-            climatology_date_range = train_date_range
-            covariate_rolling_window = None
-            covariate_rolling_mode = "center"
-            train_covariate_time = Time(
-                date_range=train_date_range,
-                sampling=time_sampling,
-                custom_climatology_date_range=climatology_date_range,
-                rolling_window=covariate_rolling_window,
-                rolling_mode=covariate_rolling_mode,
-            )
-            test_covariate_time = Time(
-                date_range=test_date_range,
-                sampling=time_sampling,
-                custom_climatology_date_range=climatology_date_range,
-                rolling_window=covariate_rolling_window,
-                rolling_mode=covariate_rolling_mode,
-            )
-            covariate_climatology = Climatology(remove=False, standardize=True)
-            covariate_vars = [era5.Var.SST]
-            covariate_domain = era5.nino34_domain(step_lon=4, step_lat=4)
-            projection_rolling_window = None
-            projection_rolling_mode = "center"
-            projection_time = Time(
-                date_range=train_date_range,
-                sampling=time_sampling,
-                custom_climatology_date_range=climatology_date_range,
-                rolling_window=projection_rolling_window,
-                rolling_mode=projection_rolling_mode,
-            )
-            projection_climatology = Climatology(
-                remove=False, standardize=False
-            )
-            projection_vars = [era5.Var.SST]
-            projection_domain = era5.global_domain(step_lon=4, step_lat=4)
-            response_rolling_window = None
-            response_rolling_mode = "center"
-            train_response_time = Time(
-                date_range=train_date_range,
-                sampling=time_sampling,
-                rolling_window=response_rolling_window,
-                rolling_mode=response_rolling_mode,
-                custom_climatology_date_range=climatology_date_range,
-            )
-            test_response_time = Time(
-                date_range=test_date_range,
-                sampling=time_sampling,
-                rolling_window=response_rolling_window,
-                rolling_mode=response_rolling_mode,
-                custom_climatology_date_range=climatology_date_range,
-            )
-            response_climatology = Climatology(remove=True, standardize=False)
-            response_var = era5.Var.SST
-            response_domain = era5.nino34_domain(sampling="area_averaged")
-            train_covariate_specs = (
-                era5.DataSpecs(
-                    vars=covariate_vars,
-                    domain=covariate_domain,
-                    time=train_covariate_time,
-                    io=era5_io,
-                    climatology=covariate_climatology,
-                ),
-            )
-            projection_specs = era5.DataSpecs(
-                vars=projection_vars,
-                domain=projection_domain,
-                time=projection_time,
-                io=era5_io,
-                climatology=projection_climatology,
-            )
-            train_response_specs = era5.DataSpecs(
-                vars=[response_var],
-                domain=response_domain,
-                time=train_response_time,
-                io=era5_io,
-                climatology=response_climatology,
-            )
-            test_covariate_specs = (
-                era5.DataSpecs(
-                    vars=covariate_vars,
-                    domain=covariate_domain,
-                    time=test_covariate_time,
-                    io=era5_io,
-                    climatology=covariate_climatology,
-                ),
-            )
-            test_response_specs = era5.DataSpecs(
-                vars=[response_var],
-                domain=response_domain,
-                time=test_response_time,
-                io=era5_io,
-                climatology=response_climatology,
-            )
-            train_data_pars = DataPars(
-                covariate=Covariate(specs=train_covariate_specs),
-                response=Response(specs=train_response_specs),
-                **common_pars,
-            )
-            test_data_pars = DataPars(
-                covariate=Covariate(specs=test_covariate_specs),
-                response=Response(specs=test_response_specs),
-                **common_pars,
-            )
-            bw_tune_pars = TunePars(
-                manifold_dim=None,
-                num_bandwidths=128,
-                log10_bandwidth_lims=(-3, 3),
-                bandwidth_scl=1,
-            )
-            if cone_pars is not None:
-                tune_pars = TunePars(
-                    manifold_dim=None,
-                    num_bandwidths=128,
-                    log10_bandwidth_lims=(-3, 3),
-                    bandwidth_scl=2,
-                )
-            else:
-                tune_pars = TunePars(
-                    manifold_dim=None,
-                    num_bandwidths=128,
-                    log10_bandwidth_lims=(-3, 3),
-                    bandwidth_scl=1,
-                )
-            match kernel_normalization:
-                case "diffusion_maps":
-                    kernel_pars = DmKernelPars(
-                        normalization="fokkerplanck",
-                        eigensolver="eigh",
-                        num_eigs=512,
-                    )
-                case "bistochastic":
-                    kernel_pars = BsKernelPars(
-                        eigensolver="svd",
-                        num_eigs=512,
-                    )
-            pred_pars = PredPars(
-                dt=1, which_eigs=512, num_steps=num_pred_steps
-            )
-            kernel_projection_pars = ProjectionPars(
-                data=projection_specs,
-                time_origin=train_data_pars.delay_embedding_center,
-                which_pcs=[0, 1, 2, 3],
-                lead_steps=0,
-            )
-            if len(jax_env.devices) > 1:
-                sharder = NamedSharder(
-                    devices=jax_env.devices,
-                    shape=(len(jax_env.devices),),
-                    axis_names=("x"),
-                )
-                x_sharding = sharder.sharding("x")
-                replicating = sharder.sharding(None)
-                l2_shardings = L2FnAlgebraShardings(
-                    data=x_sharding, vectors=x_sharding
-                )
-                l2_tst_shardings = L2FnAlgebraShardings(
-                    data=replicating, vectors=replicating
-                )
-                kernel_eigen_shardings = KernelEigenShardings(
-                    eigenvalues=replicating,
-                    eigenvectors=x_sharding,
-                    weights=x_sharding,
-                )
-                train_shardings = TrainShardings(
-                    l2=l2_shardings,
-                    kernel_eigen=kernel_eigen_shardings,
-                )
-                test_shardings = TestShardings(l2=l2_tst_shardings)
-            else:
-                train_shardings = TrainShardings()
-                test_shardings = TestShardings()
-            shardings = Shardings(train=train_shardings, test=test_shardings)
         case Experiment.ELNINO_2027_FROM_ERA5_NINO34SST:
             cone_pars = ConePars(zeta=0.99) if cone_kernel else None
             era5_io = era5.IO(
@@ -495,15 +186,14 @@ def from_experiment(
             time_sampling = "monthly"
             fd_order = 4
             num_pred_steps = 24
-            train_date_range = ("1940-01-01", "2026-08-31")
-            test_date_range = ("2009-01-01", "2026-08-31")
+            train_date_range = ("1940-01-01", "2026-03-01")
+            test_date_range = ("1990-01-01", "2026-08-31")
             common_pars: CommonPars = {
-                "num_half_delays": 6,
+                "num_half_delays": 10,
                 "velocity_covariate": True if cone_pars is not None else False,
                 "velocity_fd_order": fd_order
                 if cone_pars is not None
                 else None,
-                "num_before": 0,
             }
             climatology_date_range = train_date_range
             covariate_rolling_window = None
@@ -539,8 +229,8 @@ def from_experiment(
             )
             projection_vars = [era5.Var.SST]
             projection_domain = era5.global_domain(step_lon=4, step_lat=4)
-            response_rolling_window = None
-            response_rolling_mode = "center"
+            response_rolling_window = 3
+            response_rolling_mode = "backward"
             train_response_time = Time(
                 date_range=train_date_range,
                 sampling=time_sampling,
@@ -626,7 +316,7 @@ def from_experiment(
                     manifold_dim=None,
                     num_bandwidths=128,
                     log10_bandwidth_lims=(-3, 3),
-                    bandwidth_scl=1,
+                    bandwidth_scl=2,
                 )
             match kernel_normalization:
                 case "diffusion_maps":
@@ -640,9 +330,572 @@ def from_experiment(
                         eigensolver="svd",
                         num_eigs=512,
                     )
-            pred_pars = PredPars(
-                dt=1, which_eigs=512, num_steps=num_pred_steps
+            pred_pars = KAFPredPars(which_eigs=512, num_steps=num_pred_steps)
+            kernel_projection_pars = ProjectionPars(
+                data=projection_specs,
+                time_origin=train_data_pars.delay_embedding_center,
+                which_pcs=[0, 1, 2, 3],
+                lead_steps=0,
             )
+            if len(jax_env.devices) > 1:
+                sharder = NamedSharder(
+                    devices=jax_env.devices,
+                    shape=(len(jax_env.devices),),
+                    axis_names=("x"),
+                )
+                x_sharding = sharder.sharding("x")
+                replicating = sharder.sharding(None)
+                l2_shardings = L2FnAlgebraShardings(
+                    data=x_sharding, vectors=x_sharding
+                )
+                l2_tst_shardings = L2FnAlgebraShardings(
+                    data=replicating, vectors=replicating
+                )
+                kernel_eigen_shardings = KernelEigenShardings(
+                    eigenvalues=replicating,
+                    eigenvectors=x_sharding,
+                    weights=x_sharding,
+                )
+                train_shardings = TrainShardings(
+                    l2=l2_shardings,
+                    kernel_eigen=kernel_eigen_shardings,
+                )
+                test_shardings = TestShardings(l2=l2_tst_shardings)
+            else:
+                train_shardings = TrainShardings()
+                test_shardings = TestShardings()
+            shardings = Shardings(train=train_shardings, test=test_shardings)
+        case Experiment.ELNINO_2016_FROM_ERA5_NINO34SST:
+            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
+            era5_io = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            time_sampling = "monthly"
+            fd_order = 4
+            num_pred_steps = 24
+            train_date_range = ("1940-01-01", "2015-01-01")
+            test_date_range = ("1990-01-01", "2026-08-31")
+            common_pars: CommonPars = {
+                "num_half_delays": 10,
+                "velocity_covariate": True if cone_pars is not None else False,
+                "velocity_fd_order": fd_order
+                if cone_pars is not None
+                else None,
+            }
+            climatology_date_range = train_date_range
+            covariate_rolling_window = None
+            covariate_rolling_mode = "center"
+            train_covariate_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            test_covariate_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            covariate_climatology = Climatology(remove=False, standardize=True)
+            covariate_vars = [era5.Var.SST]
+            covariate_domain = era5.nino34_domain(step_lon=4, step_lat=4)
+            projection_rolling_window = None
+            projection_rolling_mode = "center"
+            projection_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=projection_rolling_window,
+                rolling_mode=projection_rolling_mode,
+            )
+            projection_climatology = Climatology(
+                remove=False, standardize=False
+            )
+            projection_vars = [era5.Var.SST]
+            projection_domain = era5.global_domain(step_lon=4, step_lat=4)
+            response_rolling_window = 3
+            response_rolling_mode = "backward"
+            train_response_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            test_response_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            response_climatology = Climatology(remove=True, standardize=False)
+            response_var = era5.Var.SST
+            response_domain = era5.nino34_domain(sampling="area_averaged")
+            train_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=train_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            projection_specs = era5.DataSpecs(
+                vars=projection_vars,
+                domain=projection_domain,
+                time=projection_time,
+                io=era5_io,
+                climatology=projection_climatology,
+            )
+            train_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=train_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            test_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=test_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            test_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=test_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            train_data_pars = DataPars(
+                covariate=Covariate(specs=train_covariate_specs),
+                response=Response(specs=train_response_specs),
+                num_after=num_pred_steps,
+                **common_pars,
+            )
+            test_data_pars = DataPars(
+                covariate=Covariate(specs=test_covariate_specs),
+                response=Response(specs=test_response_specs),
+                **common_pars,
+            )
+            bw_tune_pars = TunePars(
+                manifold_dim=None,
+                num_bandwidths=128,
+                log10_bandwidth_lims=(-3, 3),
+                bandwidth_scl=1,
+            )
+            if cone_pars is not None:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=3,
+                )
+            else:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            match kernel_normalization:
+                case "diffusion_maps":
+                    kernel_pars = DmKernelPars(
+                        normalization="fokkerplanck",
+                        eigensolver="eigh",
+                        num_eigs=512,
+                    )
+                case "bistochastic":
+                    kernel_pars = BsKernelPars(
+                        eigensolver="svd",
+                        num_eigs=512,
+                    )
+            pred_pars = KAFPredPars(which_eigs=400, num_steps=num_pred_steps)
+            kernel_projection_pars = ProjectionPars(
+                data=projection_specs,
+                time_origin=train_data_pars.delay_embedding_center,
+                which_pcs=[0, 1, 2, 3],
+                lead_steps=0,
+            )
+            if len(jax_env.devices) > 1:
+                sharder = NamedSharder(
+                    devices=jax_env.devices,
+                    shape=(len(jax_env.devices),),
+                    axis_names=("x"),
+                )
+                x_sharding = sharder.sharding("x")
+                replicating = sharder.sharding(None)
+                l2_shardings = L2FnAlgebraShardings(
+                    data=x_sharding, vectors=x_sharding
+                )
+                l2_tst_shardings = L2FnAlgebraShardings(
+                    data=replicating, vectors=replicating
+                )
+                kernel_eigen_shardings = KernelEigenShardings(
+                    eigenvalues=replicating,
+                    eigenvectors=x_sharding,
+                    weights=x_sharding,
+                )
+                train_shardings = TrainShardings(
+                    l2=l2_shardings,
+                    kernel_eigen=kernel_eigen_shardings,
+                )
+                test_shardings = TestShardings(l2=l2_tst_shardings)
+            else:
+                train_shardings = TrainShardings()
+                test_shardings = TestShardings()
+            shardings = Shardings(train=train_shardings, test=test_shardings)
+        case Experiment.ELNINO_1998_FROM_ERA5_NINO34SST:
+            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
+            era5_io = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            time_sampling = "monthly"
+            fd_order = 4
+            num_pred_steps = 24
+            train_date_range = ("1940-01-01", "1997-03-01")
+            test_date_range = ("1995-07-01", "2026-08-31")
+            # test_date_range = ("1990-01-01", "2026-08-31")
+            common_pars: CommonPars = {
+                "num_half_delays": 10,
+                "velocity_covariate": True if cone_pars is not None else False,
+                "velocity_fd_order": fd_order
+                if cone_pars is not None
+                else None,
+            }
+            climatology_date_range = train_date_range
+            covariate_rolling_window = None
+            covariate_rolling_mode = "center"
+            train_covariate_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            test_covariate_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            covariate_climatology = Climatology(remove=False, standardize=True)
+            covariate_vars = [era5.Var.SST]
+            covariate_domain = era5.nino34_domain(step_lon=4, step_lat=4)
+            projection_rolling_window = None
+            projection_rolling_mode = "center"
+            projection_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=projection_rolling_window,
+                rolling_mode=projection_rolling_mode,
+            )
+            projection_climatology = Climatology(
+                remove=False, standardize=False
+            )
+            projection_vars = [era5.Var.SST]
+            projection_domain = era5.global_domain(step_lon=4, step_lat=4)
+            response_rolling_window = 3
+            response_rolling_mode = "backward"
+            train_response_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            test_response_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            response_climatology = Climatology(remove=True, standardize=False)
+            response_var = era5.Var.SST
+            response_domain = era5.nino34_domain(sampling="area_averaged")
+            train_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=train_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            projection_specs = era5.DataSpecs(
+                vars=projection_vars,
+                domain=projection_domain,
+                time=projection_time,
+                io=era5_io,
+                climatology=projection_climatology,
+            )
+            train_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=train_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            test_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=test_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            test_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=test_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            train_data_pars = DataPars(
+                covariate=Covariate(specs=train_covariate_specs),
+                response=Response(specs=train_response_specs),
+                num_after=num_pred_steps,
+                **common_pars,
+            )
+            test_data_pars = DataPars(
+                covariate=Covariate(specs=test_covariate_specs),
+                response=Response(specs=test_response_specs),
+                **common_pars,
+            )
+            bw_tune_pars = TunePars(
+                manifold_dim=None,
+                num_bandwidths=128,
+                log10_bandwidth_lims=(-3, 3),
+                bandwidth_scl=1,
+            )
+            if cone_pars is not None:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=3,
+                )
+            else:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            match kernel_normalization:
+                case "diffusion_maps":
+                    kernel_pars = DmKernelPars(
+                        normalization="fokkerplanck",
+                        eigensolver="eigh",
+                        num_eigs=512,
+                    )
+                case "bistochastic":
+                    kernel_pars = BsKernelPars(
+                        eigensolver="svd",
+                        num_eigs=512,
+                    )
+            pred_pars = KAFPredPars(which_eigs=400, num_steps=num_pred_steps)
+            kernel_projection_pars = ProjectionPars(
+                data=projection_specs,
+                time_origin=train_data_pars.delay_embedding_center,
+                which_pcs=[0, 1, 2, 3],
+                lead_steps=0,
+            )
+            if len(jax_env.devices) > 1:
+                sharder = NamedSharder(
+                    devices=jax_env.devices,
+                    shape=(len(jax_env.devices),),
+                    axis_names=("x"),
+                )
+                x_sharding = sharder.sharding("x")
+                replicating = sharder.sharding(None)
+                l2_shardings = L2FnAlgebraShardings(
+                    data=x_sharding, vectors=x_sharding
+                )
+                l2_tst_shardings = L2FnAlgebraShardings(
+                    data=replicating, vectors=replicating
+                )
+                kernel_eigen_shardings = KernelEigenShardings(
+                    eigenvalues=replicating,
+                    eigenvectors=x_sharding,
+                    weights=x_sharding,
+                )
+                train_shardings = TrainShardings(
+                    l2=l2_shardings,
+                    kernel_eigen=kernel_eigen_shardings,
+                )
+                test_shardings = TestShardings(l2=l2_tst_shardings)
+            else:
+                train_shardings = TrainShardings()
+                test_shardings = TestShardings()
+            shardings = Shardings(train=train_shardings, test=test_shardings)
+        case Experiment.ELNINO_1998_FROM_ERA5_IPSST:
+            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
+            era5_io = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            time_sampling = "monthly"
+            fd_order = 4
+            num_pred_steps = 24
+            train_date_range = ("1940-01-01", "1997-03-01")
+            test_date_range = ("1996-03-01", "2026-08-31")
+            common_pars: CommonPars = {
+                "num_half_delays": 6,
+                "velocity_covariate": True if cone_pars is not None else False,
+                "velocity_fd_order": fd_order
+                if cone_pars is not None
+                else None,
+            }
+            climatology_date_range = train_date_range
+            covariate_rolling_window = None
+            covariate_rolling_mode = "center"
+            train_covariate_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            test_covariate_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            covariate_climatology = Climatology(remove=False, standardize=True)
+            covariate_vars = [era5.Var.SST]
+            covariate_domain = era5.indo_pacific_domain(step_lon=8, step_lat=8)
+            projection_rolling_window = None
+            projection_rolling_mode = "center"
+            projection_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=projection_rolling_window,
+                rolling_mode=projection_rolling_mode,
+            )
+            projection_climatology = Climatology(
+                remove=False, standardize=False
+            )
+            projection_vars = [era5.Var.SST]
+            projection_domain = era5.global_domain(step_lon=4, step_lat=4)
+            response_rolling_window = 3
+            response_rolling_mode = "backward"
+            train_response_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            test_response_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            response_climatology = Climatology(remove=True, standardize=False)
+            response_var = era5.Var.SST
+            response_domain = era5.nino34_domain(sampling="area_averaged")
+            train_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=train_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            projection_specs = era5.DataSpecs(
+                vars=projection_vars,
+                domain=projection_domain,
+                time=projection_time,
+                io=era5_io,
+                climatology=projection_climatology,
+            )
+            train_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=train_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            test_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=test_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            test_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=test_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            train_data_pars = DataPars(
+                covariate=Covariate(specs=train_covariate_specs),
+                response=Response(specs=train_response_specs),
+                num_after=num_pred_steps,
+                **common_pars,
+            )
+            test_data_pars = DataPars(
+                covariate=Covariate(specs=test_covariate_specs),
+                response=Response(specs=test_response_specs),
+                **common_pars,
+            )
+            bw_tune_pars = TunePars(
+                manifold_dim=None,
+                num_bandwidths=128,
+                log10_bandwidth_lims=(-3, 3),
+                bandwidth_scl=1,
+            )
+            if cone_pars is not None:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            else:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            match kernel_normalization:
+                case "diffusion_maps":
+                    kernel_pars = DmKernelPars(
+                        normalization="fokkerplanck",
+                        eigensolver="eigh",
+                        num_eigs=512,
+                    )
+                case "bistochastic":
+                    kernel_pars = BsKernelPars(
+                        eigensolver="svd",
+                        num_eigs=512,
+                    )
+            pred_pars = KAFPredPars(which_eigs=400, num_steps=num_pred_steps)
             kernel_projection_pars = ProjectionPars(
                 data=projection_specs,
                 time_origin=train_data_pars.delay_embedding_center,
@@ -678,7 +931,7 @@ def from_experiment(
                 test_shardings = TestShardings()
             shardings = Shardings(train=train_shardings, test=test_shardings)
 
-    train_pars = TrainPars(
+    train_pars = KAFTrainPars(
         data=train_data_pars,
         bw_tune=bw_tune_pars,
         cone=cone_pars,
@@ -689,7 +942,7 @@ def from_experiment(
     test_pars = TestPars(
         data=test_data_pars, num_pred_steps=pred_pars.num_steps
     )
-    pars = Pars(
+    pars = KAFExperimentPars(
         train=train_pars,
         test=test_pars,
         kernel_projection=kernel_projection_pars,
@@ -815,6 +1068,7 @@ plot_forecast_skill_scores = plotit(
     clim.plot_forecast_skill_scores,
     io=io,
     mode=PLOT_MODE,
+    fmt="pdf",
     fname="pred_scores",
 )
 
@@ -1121,13 +1375,13 @@ def main():
         and INITIALIZATION_TIMES_PLT is not None
     ):
         _, plot_pred_ts = make_pred_timeseries_plotter(
-            pars.test.data, test_data, preds
+            pars.test.data, test_data, preds, var_label=None
         )
         if INITIALIZATION_TIMES_PLT == "interactive":
             while True:
                 i = input(
                     "Select initialization time "
-                    f"0-{pars.test.data.num_samples} to plot, "
+                    f"0-{pars.test.data.num_samples - 1} to plot, "
                     "or press Enter to continue. "
                 )
                 if i == "":
@@ -1171,7 +1425,9 @@ def main():
     if PLOT_MODE is not None and not {"all", "skill_scores"}.isdisjoint(
         WHICH_PLOTS
     ):
-        plot_forecast_skill_scores(pars.test.data, skill_scores)
+        plot_forecast_skill_scores(
+            pars.test.data, skill_scores, var_label="Nino 3.4 index"
+        )
 
 
 if __name__ == "__main__":

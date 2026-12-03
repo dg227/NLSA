@@ -6,6 +6,7 @@ from nlsa.koopman import (
     KoopmanParsTransf as KoopmanParsTransf,
     plot_operator_matrix as plot_operator_matrix,
     plot_generator_spectrum as plot_generator_spectrum,
+    plot_koopman_expansion_coeffs as plot_koopman_expansion_coeffs,
 )
 from nlsa.jax.koopman._koopman import (
     GeneratorShardings as GeneratorShardings,

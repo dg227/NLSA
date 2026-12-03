@@ -70,7 +70,6 @@ type SliceItem = (
         SupportsIndex | None,
         SupportsIndex | None,
     ]
-    | list[SupportsIndex]
     | Sequence[SupportsIndex]
     | None
     | EllipsisType

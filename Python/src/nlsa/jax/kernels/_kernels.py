@@ -6,10 +6,14 @@
 # compilation of matrix-vector and matrix-matrix products passed to
 # eigsh. However, other make... functions are JAX-native and can be jitted
 # at the call site as needed (e.g., in the various compute... functions).
+#
+# TODO: Consider the following refactoring of class names:
+# BsKernelPars -> BistochasticPars
+# DmKernelPars -> DiffusionMapsPars
+# KernelEigen -> Eigen
+# KernelEigenShardings -> EigenShardings
 import jax
 import jax.numpy as jnp
-
-# import matplotlib.pyplot as plt
 import nlsa.abstract_algebra as alg
 import nlsa.function_algebra as fun
 import nlsa.kernels as knl
@@ -122,10 +126,14 @@ class KernelEigen(NamedTuple):
 
     def isel(self, s: SliceItem) -> Self:
         """Slice a KernelEigen object."""
+        if isinstance(s, slice):
+            idxs = s
+        else:
+            idxs = jnp.asarray(s)
         return type(self)(
-            evals=self.evals[s],
-            evecs=self.evecs[s],
-            dual_evecs=self.dual_evecs[s],
+            evals=self.evals[idxs],
+            evecs=self.evecs[idxs],
+            dual_evecs=self.dual_evecs[idxs],
             weights=self.weights,
             bandwidth=self.bandwidth,
         )

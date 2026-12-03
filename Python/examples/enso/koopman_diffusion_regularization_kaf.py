@@ -41,7 +41,6 @@ from nlsa.jax.kernels import (
     DmKernelPars,
     KernelEigen,
     KernelEigenShardings,
-    KernelPars,
     TuneInfo,
     TunePars,
 )
@@ -58,12 +57,17 @@ from nlsa_models.climate import (
     Covariate,
     Climatology,
     DataPars,
+    ModeFamilyPars,
+    KoopmanPredPars,
+    KoopmanKAFPredPars,
+    KoopmanKAFTrainPars,
+    KoopmanKAFExperimentPars,
     NPData,
     ProjectionPars,
     Response,
     SkillScores,
+    TestPars,
     Time,
-    TimeSampling,
 )
 from pathlib import Path
 from tabulate import tabulate
@@ -73,11 +77,14 @@ from typing import Literal, TypedDict
 class Experiment(StrEnum):
     """Experiments provided in this script."""
 
-    ENSO_FROM_ERA5_IPSST = auto()
-    """ENSO extraction from ERA5 Indo-Pacific SST data ."""
+    ELNINO_1998_FROM_ERA5_IPSST = auto()
+    """Koopman analysis of the 1997-98 El Nino from ERA5 Indo-Pacific SST."""
 
-    ENSO_FROM_ERA5_NINO34SST = auto()
-    """ENSO extraction from ERA5 Nino 3.4 SST data ."""
+    ELNINO_2016_FROM_ERA5_IPSST = auto()
+    """Koopman analysis of the 2015-16 El Nino from ERA5 Indo-Pacific SST."""
+
+    ELNINO_2027_FROM_ERA5_IPSST = auto()
+    """Koopman analysis of the 2026-27 El Nino from ERA5 Indo-Pacific SST."""
 
 
 type Plots = Literal[
@@ -92,41 +99,46 @@ type Plots = Literal[
     "generator_spec",
     "koopman_eigen",
     "koopman_modes",
-    "expansion_coeffs",
-    "running_pred",
-    "pred_timeseries",
-    "skill_scores",
+    "koopman_expansion_coeffs",
+    "koopman_running_pred",
+    "kaf_expansion_coeffs",
+    "kaf_running_pred",
+    "kaf_pred_timeseries",
+    "kaf_skill_scores",
 ]
 
-EXPERIMENT: Experiment = Experiment.ENSO_FROM_ERA5_IPSST
+EXPERIMENT: Experiment = Experiment.ELNINO_2027_FROM_ERA5_IPSST
 IDX_GPU: int | Sequence[int] | None = None  # 0
 XLA_MEM_FRACTION: str | None = "0.95"
+XLA_GPU_AUTOTUNE_LEVEL: Literal[0, 1, 2, 3, 4] = 4
 JAX_CACHE_DIR: str | None = "jax_cache"
 FP: Literal["f32", "f64"] = "f32"
-CONE_KERNEL: bool = False
+CONE_KERNEL: bool = True
 KERNEL_TUNING_GRAD_METHOD: Literal["explicit", "automatic"] = "explicit"
 KERNEL_NORMALIZATION: Literal["diffusion_maps", "bistochastic"] = (
     "diffusion_maps"
 )
 MATPLOTLIB_BACKEND: Literal["Agg"] | None = None
-ERA5_DAILY_DATA_DIR = "/storage/data/era5/daily01"
-ERA5_MONTHLY_DATA_DIR = "/storage/data/era5/month_nc_1940_2025"
 OUTPUT_DATA_DIR = "examples/enso/data"
-NUM_TABULATE = 40
-EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "read"
-TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "read"
-KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "read"
-KERNEL_PROJECTION_MODE: Literal["calc", "calcsave", "read"] = "calcsave"
+NUM_TABULATE = 80
+EXTRACT_DATA_MODE: Literal["calc", "calcsave", "read"] = "calc"
+TUNE_KERNEL_MODE: Literal["calc", "calcsave", "read"] = "calc"
+KERNEL_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
+KERNEL_PROJECTION_MODE: Literal["calc", "calcsave", "read"] = "calc"
 GENERATOR_MATRIX_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KOOPMAN_EIGEN_MODE: Literal["calc", "calcsave", "read"] = "calc"
+KOOPMAN_EXPANSION_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calcsave"
+KOOPMAN_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KOOPMAN_PROJECTION_MODE: Literal["calc", "calcsave", "read"] = "calcsave"
 KOOPMAN_EIG_EVAL_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KAF_EXPANSION_COEFFS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 KAF_PREDS_MODE: Literal["calc", "calcsave", "read"] = "calc"
 SKILL_SCORES_MODE: Literal["calc", "calcsave", "read"] = "calc"
 PLOT_MODE: Literal["save", "show", "saveshow"] | None = "show"
-WHICH_PLOTS: set[Plots] = {"koopman_modes"}
-DELAY_PLOT_MODE: Literal["backward", "central"] = "central"
+WHICH_PLOTS: set[Plots] = {
+    "koopman_eigen",
+}
+DELAY_PLOT_MODE: Literal["backward", "central"] = "backward"
 PLT_DATE_RANGE: tuple[str, str] | None = None
 KERNEL_EIGS_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
 KERNEL_MODES_PLT: Sequence[int] | Literal["interactive"] | None = "interactive"
@@ -142,154 +154,31 @@ INITIALIZATION_TIMES_PLT: Sequence[int] | Literal["interactive"] | None = (
 
 jax_env = clim.initialize_jax(
     idx_gpu=IDX_GPU,
+    cache_dir=JAX_CACHE_DIR,
     xla_mem_fraction=XLA_MEM_FRACTION,
+    xla_gpu_autotune_level=XLA_GPU_AUTOTUNE_LEVEL,
     fp=FP,
 )
 clim.initialize_matplotlib(backend=MATPLOTLIB_BACKEND)
 
 
-@dataclass(frozen=True, slots=True)
-class PredPars:
-    """Dataclass containing prediction parameters."""
+class ModeFamily(StrEnum):
+    """Families of Koopman modes used in this script."""
 
-    dt: float
-    """Prediction timestep."""
-    # TODO: The dt parameter is redundant for KAF and should be removed.
-
-    num_steps: int
-    """Number of timesteps for prediction."""
-
-    idx_koopman_eig: int
-    """Koopman eigenfunction to predict."""
-
-    which_kernel_eigs: int | tuple[int, int] | list[int]
-    """Kernel eigenfunctions used in the prediction function."""
-
-    def __str__(self) -> str:
-        """Create string representing prediction parameters."""
-        match self.which_kernel_eigs:
-            case int():
-                eigs_str = "-".join(map(str, (0, self.which_kernel_eigs)))
-            case (_, _):
-                eigs_str = "-".join(map(str, self.which_kernel_eigs))
-            case list():
-                eigs_str = "_".join(map(str, self.which_kernel_eigs))
-        return "_".join(
-            (
-                f"pred_koop{self.idx_koopman_eig}",
-                f"nsteps{self.num_steps}",
-                "eigs" + eigs_str,
-            )
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class TrainPars[T: TimeSampling]:
-    """Dataclass containing the training parameter values."""
-
-    data: DataPars[T]
-    """Training data parameters."""
-
-    tune: TunePars
-    """Kernel tuning parameters."""
-
-    kernel: KernelPars
-    """Kernel eigendecomposition parameters."""
-
-    pred: PredPars
-    """Prediction parameters."""
-
-    koopman: KoopmanParsDiff
-    """Koopman operator approximation parameters."""
-
-    cone: ConePars | None = None
-    """Cone kernel parameters."""
-
-    bw_tune: TunePars | None = None
-    """Tuning parameters for kernel bandwidth function."""
-
-    def __str__(self) -> str:
-        """Create string representation of training parameters."""
-        if self.cone is not None:
-            cone_str = str(self.cone)
-        else:
-            cone_str = ""
-        if self.bw_tune is None:
-            bw_tune_str = ""
-        else:
-            bw_tune_str = str(self.bw_tune)
-        return "_".join(
-            filter(
-                None,
-                (
-                    str(self.data),
-                    str(self.tune),
-                    bw_tune_str,
-                    cone_str,
-                    str(self.kernel),
-                    str(self.koopman),
-                    str(self.pred),
-                ),
-            )
-        )
-
-    # TODO: Complete this
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a TrainPars object."""
-        tables = [self.data.tabulate(name="Training data", show=show)]
-        return "".join(tables)
-
-
-@dataclass(frozen=True, slots=True)
-class TestPars[T: TimeSampling]:
-    """Dataclass containing test parameter values."""
-
-    num_pred_steps: int
-    """Number of prediction steps."""
-
-    data: DataPars[T]
-    """Test data parameters."""
-
-    # TODO: Complete this
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a TestPars object."""
-        tables = [self.data.tabulate(name="Test data", show=show)]
-        return "".join(tables)
-
-
-@dataclass(frozen=True, slots=True)
-class Pars[T: TimeSampling]:
-    """Dataclass containing the parameter values used in this example."""
-
-    train: TrainPars[T]
-    """Training parameters."""
-
-    test: TestPars[T]
-    """Test parameters."""
-
-    kernel_projection: ProjectionPars[T] | None = None
-    """Kernel projection parameters."""
-
-    koopman_projection: ProjectionPars[T] | None = None
-    """Kernel projection parameters."""
-
-    def tabulate(self, show: bool = True) -> str:
-        """Create tabulated summary of the properties of a Pars object."""
-        if self.kernel_projection is not None:
-            kernel_proj_tab = self.kernel_projection.tabulate(show=show)
-        else:
-            kernel_proj_tab = None
-        if self.koopman_projection is not None:
-            koopman_proj_tab = self.koopman_projection.tabulate(show=show)
-        else:
-            koopman_proj_tab = None
-        tables = (
-            self.train.tabulate(show=show),
-            self.test.tabulate(show=show),
-            kernel_proj_tab,
-            koopman_proj_tab,
-        )
-        return "".join(filter(None, tables))
+    SEASONAL = "Seasonal"
+    TREND = "Trend"
+    PDO = "PDO"
+    ENSO_3YR = "3-yr ENSO"
+    ENSO_EP = "EP ENSO"
+    ENSO_CP = "CP ENSO"
+    ENSO_ALL = auto()
+    AMO = "AMO?"
+    DECADAL1 = "Decadal 1"
+    DECADAL2 = "Decadal 2"
+    DECADAL3 = "Decadal 3"
+    INTERANNUAL1 = "Interannual 1"
+    INTERANNUAL2 = "Interannual 2"
+    INTERANNUAL3 = "Interannual 3"
 
 
 class CommonPars(TypedDict):
@@ -340,22 +229,31 @@ def from_experiment(
     experiment: Experiment,
     cone_kernel: bool,
     kernel_normalization: Literal["diffusion_maps", "bistochastic"],
-) -> tuple[Pars[Literal["monthly"]], Shardings]:
+) -> tuple[
+    KoopmanKAFExperimentPars[Literal["monthly"], KoopmanParsDiff],
+    Shardings,
+]:
     """Prepare parameters and shardings for the numerical experiment."""
+    koopman_mode_family_pars: dict[str, ModeFamilyPars] | None = None
     match experiment:
-        case Experiment.ENSO_FROM_ERA5_IPSST:
+        case Experiment.ELNINO_1998_FROM_ERA5_IPSST:
             cone_pars = ConePars(zeta=0.99) if cone_kernel else None
             era5_io = era5.IO(
-                input_path=ERA5_MONTHLY_DATA_DIR, file_format="nc"
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            era5_io_proj = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202609",
+                file_format="nc",
             )
             time_sampling = "monthly"
             fd_order = 4
+            num_half_delays = 24
             num_pred_steps = 24
-            train_date_range = ("1940-01-01", "2019-12-31")
-            # test_date_range = ("2016-01-01", "2025-12-31")
-            test_date_range = ("1986-01-01", "2022-12-31")
+            train_date_range = ("1940-01-01", "1997-05-01")
+            test_date_range = ("1990-01-01", "2026-08-31")
             common_pars: CommonPars = {
-                "num_half_delays": 24,
+                "num_half_delays": num_half_delays,
                 "velocity_covariate": True if cone_pars is not None else False,
                 "velocity_fd_order": fd_order
                 if cone_pars is not None
@@ -380,7 +278,238 @@ def from_experiment(
             )
             covariate_climatology = Climatology(remove=False, standardize=True)
             covariate_vars = [era5.Var.SST]
-            covariate_domain = era5.indo_pacific_domain(step_lon=4, step_lat=4)
+            covariate_domain = era5.indo_pacific_domain(step_lon=8, step_lat=8)
+            projection_rolling_window = None
+            projection_rolling_mode = "center"
+            projection_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=projection_rolling_window,
+                rolling_mode=projection_rolling_mode,
+            )
+            projection_climatology = Climatology(
+                remove=False, standardize=False
+            )
+            projection_vars = [era5.Var.Z]
+            projection_domain = era5.global_domain(step_lon=2, step_lat=2)
+            response_rolling_window = None
+            response_rolling_mode = "center"
+            train_response_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            test_response_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                rolling_window=response_rolling_window,
+                rolling_mode=response_rolling_mode,
+                custom_climatology_date_range=climatology_date_range,
+            )
+            response_climatology = Climatology(remove=True, standardize=False)
+            response_var = era5.Var.SST
+            response_domain = era5.nino34_domain(sampling="area_averaged")
+            train_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=train_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            projection_specs = era5.DataSpecs(
+                vars=projection_vars,
+                domain=projection_domain,
+                time=projection_time,
+                io=era5_io_proj,
+                climatology=projection_climatology,
+            )
+            train_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=train_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            test_covariate_specs = (
+                era5.DataSpecs(
+                    vars=covariate_vars,
+                    domain=covariate_domain,
+                    time=test_covariate_time,
+                    io=era5_io,
+                    climatology=covariate_climatology,
+                ),
+            )
+            test_response_specs = era5.DataSpecs(
+                vars=[response_var],
+                domain=response_domain,
+                time=test_response_time,
+                io=era5_io,
+                climatology=response_climatology,
+            )
+            train_data_pars = DataPars(
+                covariate=Covariate(specs=train_covariate_specs),
+                response=Response(specs=train_response_specs),
+                num_before=fd_order // 2,
+                num_after=max(fd_order // 2, num_pred_steps),
+                eval_batch_size=None,
+                **common_pars,
+            )
+            test_data_pars = DataPars(
+                covariate=Covariate(specs=test_covariate_specs),
+                response=Response(specs=test_response_specs),
+                **common_pars,
+            )
+            bw_tune_pars = TunePars(
+                manifold_dim=None,
+                num_bandwidths=128,
+                log10_bandwidth_lims=(-3, 3),
+                bandwidth_scl=1,
+            )
+            if cone_pars is not None:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            else:
+                tune_pars = TunePars(
+                    manifold_dim=None,
+                    num_bandwidths=128,
+                    log10_bandwidth_lims=(-3, 3),
+                    bandwidth_scl=2,
+                )
+            match kernel_normalization:
+                case "diffusion_maps":
+                    kernel_pars = DmKernelPars(
+                        normalization="fokkerplanck",
+                        eigensolver="eigh",
+                        num_eigs=512,
+                    )
+                case "bistochastic":
+                    kernel_pars = BsKernelPars(
+                        eigensolver="svd",
+                        num_eigs=512,
+                    )
+            koopman_pars = KoopmanParsDiff(
+                fd_order=fd_order,
+                dt=1,
+                antisym=False,
+                tau=0.005,
+                laplacian_method="inv",
+                which_eigs_galerkin=400,
+                num_eigs=65,
+                sort_by="energy",
+                gram_batch_size=None,
+                eval_tx_batch_size=None,
+            )
+            koopman_kaf_pred_pars = KoopmanKAFPredPars(
+                which_kernel_eigs=256,
+                idx_koopman_eig=8,
+                num_steps=num_pred_steps,
+            )
+            kernel_projection_pars = None
+            koopman_projection_pars = ProjectionPars(
+                data=projection_specs,
+                time_origin=train_data_pars.delay_embedding_end,
+                which_pcs=slice(0, 64),
+                lead_steps=0,
+            )
+            koopman_mode_family_pars = {
+                "enso_all": ModeFamilyPars(
+                    name="ENSO",
+                    idx=[8, 9, 28, 32],
+                    delay_embedding_alignment="end",
+                )
+            }
+            koopman_pred_pars = KoopmanPredPars(
+                dt=1, num_steps=num_pred_steps, which_eigs=[8, 9]
+            )
+            if len(jax_env.devices) > 1:
+                sharder = NamedSharder(
+                    devices=jax_env.devices,
+                    shape=(len(jax_env.devices),),
+                    axis_names=("x"),
+                )
+                x_sharding = sharder.sharding("x")
+                replicating = sharder.sharding(None)
+                l2_shardings = L2FnAlgebraShardings(
+                    data=x_sharding, vectors=x_sharding
+                )
+                l2_tst_shardings = L2FnAlgebraShardings(
+                    data=replicating, vectors=replicating
+                )
+                l2_quad_shardings = L2FnAlgebraShardings(
+                    data=replicating, vectors=x_sharding
+                )
+                kernel_eigen_shardings = KernelEigenShardings(
+                    eigenvalues=replicating,
+                    eigenvectors=x_sharding,
+                    weights=x_sharding,
+                )
+                gen_shardings = GeneratorShardings(
+                    tangents=l2_quad_shardings,
+                    matrix=x_sharding,
+                )
+                koopman_eigen_shardings = KoopmanEigenShardings(
+                    eigenvalues=replicating,
+                    eigenvectors=replicating,
+                )
+                train_shardings = TrainShardings(
+                    l2=l2_shardings,
+                    kernel_eigen=kernel_eigen_shardings,
+                    generator=gen_shardings,
+                    koopman_eigen=koopman_eigen_shardings,
+                )
+                test_shardings = TestShardings(l2=l2_tst_shardings)
+            else:
+                train_shardings = TrainShardings()
+                test_shardings = TestShardings()
+            shardings = Shardings(train=train_shardings, test=test_shardings)
+        case Experiment.ELNINO_2016_FROM_ERA5_IPSST:
+            cone_pars = ConePars(zeta=0.99) if cone_kernel else None
+            era5_io = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            time_sampling = "monthly"
+            fd_order = 4
+            num_half_delays = 24
+            num_pred_steps = 24
+            train_date_range = ("1940-01-01", "2015-07-01")
+            test_date_range = ("1990-01-01", "2026-08-31")
+            common_pars: CommonPars = {
+                "num_half_delays": num_half_delays,
+                "velocity_covariate": True if cone_pars is not None else False,
+                "velocity_fd_order": fd_order
+                if cone_pars is not None
+                else None,
+            }
+            climatology_date_range = train_date_range
+            covariate_rolling_window = None
+            covariate_rolling_mode = "center"
+            train_covariate_time = Time(
+                date_range=train_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            test_covariate_time = Time(
+                date_range=test_date_range,
+                sampling=time_sampling,
+                custom_climatology_date_range=climatology_date_range,
+                rolling_window=covariate_rolling_window,
+                rolling_mode=covariate_rolling_mode,
+            )
+            covariate_climatology = Climatology(remove=False, standardize=True)
+            covariate_vars = [era5.Var.SST]
+            covariate_domain = era5.indo_pacific_domain(step_lon=8, step_lat=8)
             projection_rolling_window = None
             projection_rolling_mode = "center"
             projection_time = Time(
@@ -457,15 +586,13 @@ def from_experiment(
                 covariate=Covariate(specs=train_covariate_specs),
                 response=Response(specs=train_response_specs),
                 num_before=fd_order // 2,
-                num_after=fd_order // 2 + num_pred_steps,
+                num_after=max(fd_order // 2, num_pred_steps),
                 eval_batch_size=None,
                 **common_pars,
             )
             test_data_pars = DataPars(
                 covariate=Covariate(specs=test_covariate_specs),
                 response=Response(specs=test_response_specs),
-                num_before=0,
-                num_after=num_pred_steps,
                 **common_pars,
             )
             bw_tune_pars = TunePars(
@@ -486,14 +613,14 @@ def from_experiment(
                     manifold_dim=None,
                     num_bandwidths=128,
                     log10_bandwidth_lims=(-3, 3),
-                    bandwidth_scl=1.5,
+                    bandwidth_scl=2,
                 )
             match kernel_normalization:
                 case "diffusion_maps":
                     kernel_pars = DmKernelPars(
                         normalization="fokkerplanck",
                         eigensolver="eigh",
-                        num_eigs=512,
+                        num_eigs=800,
                     )
                 case "bistochastic":
                     kernel_pars = BsKernelPars(
@@ -503,26 +630,35 @@ def from_experiment(
             koopman_pars = KoopmanParsDiff(
                 fd_order=fd_order,
                 dt=1,
-                antisym=True,
-                tau=0.01,
+                antisym=False,
+                tau=0.002,
                 laplacian_method="inv",
-                which_eigs_galerkin=256,
-                num_eigs=65,
+                which_eigs_galerkin=400,
+                num_eigs=129,
                 sort_by="energy",
                 gram_batch_size=None,
                 eval_tx_batch_size=None,
             )
-            pred_pars = PredPars(
-                dt=1,
-                which_kernel_eigs=512,
-                idx_koopman_eig=17,
+            koopman_mode_family_pars = {
+                "enso_all": ModeFamilyPars(
+                    name="ENSO",
+                    idx=[15, 16],
+                    delay_embedding_alignment="end",
+                )
+            }
+            koopman_pred_pars = KoopmanPredPars(
+                dt=1, num_steps=num_pred_steps, which_eigs=[15, 16]
+            )
+            koopman_kaf_pred_pars = KoopmanKAFPredPars(
+                which_kernel_eigs=400,
+                idx_koopman_eig=64,
                 num_steps=num_pred_steps,
             )
             kernel_projection_pars = None
             koopman_projection_pars = ProjectionPars(
                 data=projection_specs,
                 time_origin=train_data_pars.delay_embedding_center,
-                which_pcs=slice(0, 25),
+                which_pcs=slice(0, 65),
                 lead_steps=0,
             )
             if len(jax_env.devices) > 1:
@@ -566,18 +702,24 @@ def from_experiment(
                 train_shardings = TrainShardings()
                 test_shardings = TestShardings()
             shardings = Shardings(train=train_shardings, test=test_shardings)
-        case Experiment.ENSO_FROM_ERA5_NINO34SST:
+        case Experiment.ELNINO_2027_FROM_ERA5_IPSST:
             cone_pars = ConePars(zeta=0.99) if cone_kernel else None
             era5_io = era5.IO(
-                input_path=ERA5_MONTHLY_DATA_DIR, file_format="nc"
+                input_path="/storage/data/era5/monthly_1940-202608_nc",
+                file_format="nc",
+            )
+            era5_io_proj = era5.IO(
+                input_path="/storage/data/era5/monthly_1940-202609",
+                file_format="nc",
             )
             time_sampling = "monthly"
             fd_order = 4
+            num_half_delays = 24
             num_pred_steps = 24
-            train_date_range = ("1940-01-01", "2019-12-31")
-            test_date_range = ("2016-01-01", "2025-12-31")
+            train_date_range = ("1940-01-01", "2026-08-01")
+            test_date_range = ("1990-01-01", "2026-08-31")
             common_pars: CommonPars = {
-                "num_half_delays": 24,
+                "num_half_delays": num_half_delays,
                 "velocity_covariate": True if cone_pars is not None else False,
                 "velocity_fd_order": fd_order
                 if cone_pars is not None
@@ -602,7 +744,7 @@ def from_experiment(
             )
             covariate_climatology = Climatology(remove=False, standardize=True)
             covariate_vars = [era5.Var.SST]
-            covariate_domain = era5.nino34_domain(step_lon=4, step_lat=4)
+            covariate_domain = era5.indo_pacific_domain(step_lon=8, step_lat=8)
             projection_rolling_window = None
             projection_rolling_mode = "center"
             projection_time = Time(
@@ -615,8 +757,13 @@ def from_experiment(
             projection_climatology = Climatology(
                 remove=False, standardize=False
             )
-            projection_vars = [era5.Var.SST]
-            projection_domain = era5.global_domain(step_lon=4, step_lat=4)
+            projection_vars = [
+                era5.Var.SST,
+                era5.Var.U10,
+                era5.Var.Z,
+                era5.Var.TP,
+            ]
+            projection_domain = era5.global_domain(step_lon=2, step_lat=2)
             response_rolling_window = None
             response_rolling_mode = "center"
             train_response_time = Time(
@@ -645,19 +792,19 @@ def from_experiment(
                     climatology=covariate_climatology,
                 ),
             )
+            projection_specs = era5.DataSpecs(
+                vars=projection_vars,
+                domain=projection_domain,
+                time=projection_time,
+                io=era5_io_proj,
+                climatology=projection_climatology,
+            )
             train_response_specs = era5.DataSpecs(
                 vars=[response_var],
                 domain=response_domain,
                 time=train_response_time,
                 io=era5_io,
                 climatology=response_climatology,
-            )
-            projection_specs = era5.DataSpecs(
-                vars=projection_vars,
-                domain=projection_domain,
-                time=projection_time,
-                io=era5_io,
-                climatology=projection_climatology,
             )
             test_covariate_specs = (
                 era5.DataSpecs(
@@ -679,15 +826,13 @@ def from_experiment(
                 covariate=Covariate(specs=train_covariate_specs),
                 response=Response(specs=train_response_specs),
                 num_before=fd_order // 2,
-                num_after=fd_order // 2 + num_pred_steps,
-                eval_batch_size=442,
+                num_after=max(fd_order // 2, num_pred_steps),
+                eval_batch_size=None,
                 **common_pars,
             )
             test_data_pars = DataPars(
                 covariate=Covariate(specs=test_covariate_specs),
                 response=Response(specs=test_response_specs),
-                num_before=0,
-                num_after=num_pred_steps,
                 **common_pars,
             )
             bw_tune_pars = TunePars(
@@ -708,45 +853,118 @@ def from_experiment(
                     manifold_dim=None,
                     num_bandwidths=128,
                     log10_bandwidth_lims=(-3, 3),
-                    bandwidth_scl=1.5,
-                    bandwidth_batch_size=32,
+                    bandwidth_scl=2,
                 )
             match kernel_normalization:
                 case "diffusion_maps":
                     kernel_pars = DmKernelPars(
                         normalization="fokkerplanck",
                         eigensolver="eigh",
-                        num_eigs=512,
+                        num_eigs=800,
                     )
                 case "bistochastic":
                     kernel_pars = BsKernelPars(
                         eigensolver="svd",
                         num_eigs=512,
                     )
+            kernel_projection_pars = None
             koopman_pars = KoopmanParsDiff(
                 fd_order=fd_order,
                 dt=1,
-                antisym=True,
+                antisym=False,
                 tau=0.005,
                 laplacian_method="inv",
-                which_eigs_galerkin=64,
-                num_eigs=65,
+                which_eigs_galerkin=400,
+                num_eigs=129,
                 sort_by="energy",
-                gram_batch_size=16,
+                gram_batch_size=None,
                 eval_tx_batch_size=None,
             )
-            pred_pars = PredPars(
-                dt=1,
-                which_kernel_eigs=512,
-                idx_koopman_eig=3,
-                num_steps=num_pred_steps,
-            )
-            kernel_projection_pars = None
             koopman_projection_pars = ProjectionPars(
                 data=projection_specs,
-                time_origin=train_data_pars.delay_embedding_center,
-                which_pcs=[0, 1, 2, 3],
+                time_origin=train_data_pars.delay_embedding_end,
+                which_pcs=slice(0, 65),
                 lead_steps=0,
+            )
+            koopman_mode_family_pars = {
+                ModeFamily.SEASONAL: ModeFamilyPars(
+                    name=ModeFamily.SEASONAL,
+                    idx=[1, 2, 3, 4, 5, 6],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.TREND: ModeFamilyPars(
+                    name=ModeFamily.TREND,
+                    idx=[7, 8, 9, 12, 13, 57, 58],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.ENSO_EP: ModeFamilyPars(
+                    name=ModeFamily.ENSO_EP,
+                    idx=[10, 11, 14, 15, 17, 18, 21, 22, 32, 33],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.PDO: ModeFamilyPars(
+                    name=ModeFamily.PDO,
+                    idx=[16, 19, 20, 37, 38],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.AMO: ModeFamilyPars(
+                    name=ModeFamily.AMO,
+                    idx=[23, 24, 29, 30, 34, 35],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.ENSO_3YR: ModeFamilyPars(
+                    name=ModeFamily.ENSO_3YR,
+                    idx=[25, 26, 27, 28, 45, 46],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.DECADAL1: ModeFamilyPars(
+                    name=ModeFamily.DECADAL1,
+                    idx=[31, 43, 44],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.DECADAL2: ModeFamilyPars(
+                    name=ModeFamily.DECADAL2,
+                    idx=[36, 49, 50],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.ENSO_CP: ModeFamilyPars(
+                    name=ModeFamily.ENSO_CP,
+                    idx=[39, 40, 47, 48],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.DECADAL3: ModeFamilyPars(
+                    name=ModeFamily.DECADAL3,
+                    idx=[41, 42, 53, 54, 59, 60],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.INTERANNUAL1: ModeFamilyPars(
+                    name=ModeFamily.INTERANNUAL1,
+                    idx=[51, 52],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.INTERANNUAL2: ModeFamilyPars(
+                    name=ModeFamily.INTERANNUAL2,
+                    idx=[55, 56],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.INTERANNUAL3: ModeFamilyPars(
+                    name=ModeFamily.INTERANNUAL3,
+                    idx=[61, 62],
+                    delay_embedding_alignment="end",
+                ),
+                ModeFamily.ENSO_ALL: ModeFamilyPars(
+                    name=ModeFamily.ENSO_ALL,
+                    idx=[10, 11, 25, 26, 39, 40],
+                    delay_embedding_alignment="end",
+                ),
+            }
+            koopman_pred_pars = KoopmanPredPars(
+                dt=1, num_steps=num_pred_steps, which_eigs=63
+            )
+            koopman_kaf_pred_pars = KoopmanKAFPredPars(
+                which_kernel_eigs=400,
+                idx_koopman_eig=koopman_mode_family_pars["enso_all"].idx[0],
+                num_steps=num_pred_steps,
             )
             if len(jax_env.devices) > 1:
                 sharder = NamedSharder(
@@ -790,23 +1008,25 @@ def from_experiment(
                 test_shardings = TestShardings()
             shardings = Shardings(train=train_shardings, test=test_shardings)
 
-    train_pars = TrainPars(
+    train_pars = KoopmanKAFTrainPars(
         data=train_data_pars,
         bw_tune=bw_tune_pars,
         cone=cone_pars,
         tune=tune_pars,
         kernel=kernel_pars,
         koopman=koopman_pars,
-        pred=pred_pars,
+        koopman_pred=koopman_pred_pars,
+        koopman_kaf_pred=koopman_kaf_pred_pars,
     )
     test_pars = TestPars(
-        data=test_data_pars, num_pred_steps=pred_pars.num_steps
+        data=test_data_pars, num_pred_steps=koopman_kaf_pred_pars.num_steps
     )
-    pars = Pars(
+    pars = KoopmanKAFExperimentPars(
         train=train_pars,
         test=test_pars,
         kernel_projection=kernel_projection_pars,
         koopman_projection=koopman_projection_pars,
+        koopman_mode_family=koopman_mode_family_pars,
     )
     return pars, shardings
 
@@ -885,6 +1105,24 @@ evaluate_koopman_eigenfunction = timeit(
         cls=Array,
     )
 )
+compute_koopman_expansion_coeffs = timeit(
+    pickleit(
+        clim.compute_koopman_expansion_coeffs,
+        io=io,
+        mode=KOOPMAN_EXPANSION_COEFFS_MODE,
+        fname="koopman_expansion_coeffs",
+        cls=Array,
+    )
+)
+compute_koopman_preds = timeit(
+    pickleit(
+        koop.compute_koopman_preds,
+        io=io,
+        mode=KOOPMAN_PREDS_MODE,
+        fname="koopman_preds",
+        cls=Array,
+    )
+)
 compute_koopman_eigen_projections = timeit(
     netcdfit(
         clim.compute_eigenfunction_projections,
@@ -959,6 +1197,7 @@ make_koopman_evecs_plotter = plotem(
     io=io,
     mode=PLOT_MODE,
     fname="koopman_eigen",
+    fmt="pdf",
 )
 make_koopman_mode_plotter = plotem(
     clim.make_2d_mode_plotter_with_leads,
@@ -966,23 +1205,35 @@ make_koopman_mode_plotter = plotem(
     mode=PLOT_MODE,
     fname="koopman_modes",
 )
+plot_koopman_expansion_coeffs = plotit(
+    koop.plot_koopman_expansion_coeffs,
+    io=io,
+    mode=PLOT_MODE,
+    fname="koopman_expansion_coeffs",
+)
+make_koopman_running_pred_plotter = plotem(
+    clim.make_running_pred_plotter,
+    io=io,
+    mode=PLOT_MODE,
+    fname="koopman_pred_running",
+)
 plot_kaf_expansion_coeffs = plotit(
     knl.plot_kaf_expansion_coeffs,
     io=io,
     mode=PLOT_MODE,
     fname="kaf_expansion_coeffs",
 )
-make_running_pred_plotter = plotem(
+make_kaf_running_pred_plotter = plotem(
     clim.make_running_pred_plotter,
     io=io,
     mode=PLOT_MODE,
-    fname="pred_running",
+    fname="kaf_pred_running",
 )
-make_pred_timeseries_plotter = plotem(
+make_kaf_pred_timeseries_plotter = plotem(
     clim.make_pred_timeseries_plotter,
     io=io,
     mode=PLOT_MODE,
-    fname="pred_timeseries",
+    fname="kaf_pred_timeseries",
 )
 plot_forecast_skill_scores = plotit(
     clim.plot_forecast_skill_scores,
@@ -993,7 +1244,7 @@ plot_forecast_skill_scores = plotit(
 
 
 def main():
-    """Koopman analysis of ESTCP data."""
+    """Koopman analysis and kernel analog forecasting of ENSO."""
     global io
 
     # Display information about the computation to be performed
@@ -1199,7 +1450,7 @@ def main():
             _, plot_kernel_mode = make_kernel_mode_plotter(
                 ds_kernel_proj,
                 vars=pars.kernel_projection.data.varnames,
-                ocean_only_vars=pars.kernel_projection.data.varnames,
+                # ocean_only_vars=pars.kernel_projection.data.varnames[0],
             )
             if KERNEL_MODES_PLT == "interactive":
                 while True:
@@ -1303,7 +1554,29 @@ def main():
     if PLOT_MODE is not None and not {"all", "generator_spec"}.isdisjoint(
         WHICH_PLOTS
     ):
-        plot_generator_spectrum(koopman_eigen)
+        plot_generator_spectrum(
+            koopman_eigen,
+            frequency_scaling=12 / (2 * np.pi),
+            frequency_symbol="$\\nu_j$",
+            frequency_units="1/yr",
+        )
+
+    # Perform phase alignment of ENSO eigenmodes
+    if pars.koopman_mode_family is not None:
+        io /= str(pars.koopman_mode_family["enso_all"])
+        koopman_eigen, _ = clim.phase_align_koopman_eigen(
+            (pars.train.data, pars.train.kernel, pars.train.koopman),
+            c_k,
+            impl_l2,
+            train_data,
+            kernel,
+            kernel_eigen,
+            koopman_eigen,
+            which_eigs=pars.koopman_mode_family["enso_all"].idx,
+            delay_embedding_alignment=pars.koopman_mode_family[
+                "enso_all"
+            ].delay_embedding_alignment,
+        )
 
     # Plot representative Koopman eigenfunctions
     if (
@@ -1326,6 +1599,10 @@ def main():
             kernel,
             delay_plot_mode=DELAY_PLOT_MODE,
             plt_date_range=PLT_DATE_RANGE,
+            figsize_scaling_factor=1,
+            title_formatter=clim.make_koopman_evec_title_formatter(
+                pars.koopman_mode_family
+            ),
         )
         if KOOPMAN_EIGS_PLT == "interactive":
             while True:
@@ -1367,7 +1644,7 @@ def main():
             _, plot_koopman_mode = make_koopman_mode_plotter(
                 ds_koopman_proj,
                 vars=pars.koopman_projection.data.varnames,
-                ocean_only_vars=pars.koopman_projection.data.varnames,
+                # ocean_only_vars=pars.koopman_projection.data.varnames[0],
             )
             if KOOPMAN_MODES_PLT == "interactive":
                 while True:
@@ -1391,38 +1668,175 @@ def main():
 
         io -= 2
 
-    # Compute values of the prediction eigenfunction
-    io /= str(pars.train.pred)
-    impl_eval_kaf = clim.make_data_driven_evaluation_functional(
-        data_pars=pars.train.data,
+    # Compute expansion coefficients of the response function
+    io /= str(pars.train.koopman_pred)
+    io /= str(pars.train.data.response)
+    koopman_coeffs = compute_koopman_expansion_coeffs(
+        (pars.train.data, pars.train.kernel, pars.train.koopman),
+        c_k,
+        impl_l2,
+        train_data,
+        kernel,
+        kernel_eigen,
+        koopman_eigen,
+        pars.train.koopman_pred.which_eigs,
+    )
+
+    # Make bar plot of KAF response coefficients
+    if PLOT_MODE is not None and not {
+        "all",
+        "koopman_expansion_coeffs",
+    }.isdisjoint(WHICH_PLOTS):
+        plot_koopman_expansion_coeffs(
+            koopman_coeffs,
+            title=("Nino 3.4 index"),
+        )
+
+    # Perform time series prediction
+    io /= str(pars.test.data)
+    koopman_preds = compute_koopman_preds(
+        (pars.train.kernel, pars.train.koopman),
+        c_k,
+        impl_l2,
+        train_data,
+        kernel,
+        kernel_eigen,
+        koopman_eigen,
+        koopman_coeffs,
+        impl_l2_tst,
+        test_data,
+        num_steps=pars.train.koopman_pred.num_steps,
+        dt=1,
+        which_eigs=pars.train.koopman_pred.which_eigs,
+    ).real
+
+    # Plot running forecast
+    if (
+        PLOT_MODE is not None
+        and not {"all", "koopman_running_pred"}.isdisjoint(WHICH_PLOTS)
+        and LEAD_TIMES_PLT is not None
+    ):
+        _, plot_pred = make_koopman_running_pred_plotter(
+            pars.test.data, test_data, koopman_preds
+        )
+        if LEAD_TIMES_PLT == "interactive":
+            while True:
+                i = input(
+                    "Select lead time "
+                    f"0-{pars.test.num_pred_steps} to plot, "
+                    "or press Enter to continue. "
+                )
+                if i == "":
+                    break
+                else:
+                    try:
+                        plot_pred(int(i))
+                    except ValueError:
+                        print("Invalid input.")
+        else:
+            for i in LEAD_TIMES_PLT:
+                plot_pred(i)
+                if "show" in PLOT_MODE:
+                    input("Press any key to continue...")
+
+    # Compute values of the prediction eigenfunction for training and testing
+    # By setting num_after=0 in eig_data_pars, we recoup the
+    # num_pred_steps samples that were reserved in pars.train.data.num_after.
+    io /= str(pars.train.koopman_kaf_pred)
+    io /= str(pars.train.data.covariate)
+    eig_data_pars = DataPars(
+        covariate=pars.train.data.covariate,
+        response=pars.train.data.response,
+        num_half_delays=pars.train.data.num_half_delays,
+        num_before=pars.train.data.num_before,
+        num_after=0,
+        velocity_covariate=pars.train.data.velocity_covariate,
+        velocity_fd_order=pars.train.data.velocity_fd_order,
+    )
+    impl_eval_koop = clim.make_data_driven_evaluation_functional(
+        data_pars=eig_data_pars,
         dtype=jax_env.real_dtype,
-        num_before=0,
-        num_after=pars.train.pred.num_steps,
         shardings=shardings.train.l2,
     )
     koop_efun_vals = evaluate_koopman_eigenfunction(
         (pars.train.kernel, pars.train.koopman),
         c_k,
         impl_l2,
-        impl_eval_kaf,
+        impl_eval_koop,
         kernel,
-        pars.train.pred.idx_koopman_eig,
+        pars.train.koopman_kaf_pred.idx_koopman_eig,
         train_data,
         kernel_eigen,
         koopman_eigen,
         train_data,
     )
+    io -= 1
+    io /= str(pars.test.data.covariate)
+    test_eig_data_pars = DataPars(
+        covariate=pars.test.data.covariate,
+        response=pars.test.data.response,
+        num_half_delays=pars.test.data.num_half_delays,
+        num_before=pars.test.data.num_before,
+        num_after=0,
+        velocity_covariate=pars.test.data.velocity_covariate,
+        velocity_fd_order=pars.test.data.velocity_fd_order,
+    )
+    impl_eval_koop_tst = clim.make_data_driven_evaluation_functional(
+        data_pars=test_eig_data_pars,
+        dtype=jax_env.real_dtype,
+        shardings=shardings.test.l2,
+    )
+    koop_efun_vals_tst = evaluate_koopman_eigenfunction(
+        (pars.train.kernel, pars.train.koopman),
+        c_k,
+        impl_l2,
+        impl_eval_koop_tst,
+        kernel,
+        pars.train.koopman_kaf_pred.idx_koopman_eig,
+        train_data,
+        kernel_eigen,
+        koopman_eigen,
+        test_data,
+    )
+    io -= 1
+
+    # Create KAF training dataset
+    kaf_response = jnp.full(
+        pars.train.data.num_total_samples,
+        jnp.nan + 1j * jnp.nan,
+        dtype=jax_env.complex_dtype,
+    )
+    kaf_response = kaf_response.at[
+        pars.train.data.delay_embedding_end : (
+            pars.train.data.delay_embedding_end + len(koop_efun_vals)
+        )
+    ].set(koop_efun_vals)
+    kaf_train_data = clim.Data(
+        covariate=train_data.covariate, response=kaf_response
+    )
+    kaf_response_tst = jnp.full(
+        pars.test.data.num_total_samples,
+        jnp.nan + 1j * jnp.nan,
+        dtype=jax_env.complex_dtype,
+    )
+    kaf_response_tst = kaf_response_tst.at[
+        pars.test.data.delay_embedding_end : (
+            pars.test.data.delay_embedding_end + len(koop_efun_vals_tst)
+        )
+    ].set(koop_efun_vals_tst)
+    kaf_test_data = clim.Data(
+        covariate=test_data.covariate, response=kaf_response_tst
+    )
 
     # Compute expansion coefficients of the prediction eigenfunction
-    coeffs = compute_kaf_expansion_coeffs(
+    kaf_coeffs = compute_kaf_expansion_coeffs(
         (pars.train.data, pars.train.kernel),
         impl_l2,
-        train_data,
+        kaf_train_data,
         kernel,
         kernel_eigen,
-        pars.train.pred.num_steps,
-        pars.train.pred.which_kernel_eigs,
-        responses=koop_efun_vals.real,
+        pars.train.koopman_kaf_pred.num_steps,
+        pars.train.koopman_kaf_pred.which_kernel_eigs,
     )
 
     # Make heatmap of KAF response coefficients
@@ -1430,62 +1844,39 @@ def main():
         WHICH_PLOTS
     ):
         plot_kaf_expansion_coeffs(
-            coeffs,
+            kaf_coeffs,
             title=(
                 "Koopman eigenfunction "
-                f"$\\zeta_{{{pars.train.pred.idx_koopman_eig}}}$"
+                f"$\\zeta_{{{pars.train.koopman_kaf_pred.idx_koopman_eig}}}$"
             ),
         )
 
     # Perform time series prediction
     io /= str(pars.test.data)
-    preds = compute_kaf_preds(
+    kaf_preds = compute_kaf_preds(
         pars.train.kernel,
         impl_l2,
-        train_data,
+        kaf_train_data,
         kernel,
         kernel_eigen,
-        coeffs,
+        kaf_coeffs,
         impl_l2_tst,
-        test_data,
-        pars.train.pred.which_kernel_eigs,
-    )
-
-    # Compute out-of-sample values of Koopman eigenfunction
-    impl_eval_kaf_tst = clim.make_data_driven_evaluation_functional(
-        data_pars=pars.test.data,
-        dtype=jax_env.real_dtype,
-        num_before=pars.test.data.num_before,
-        num_after=pars.test.data.num_after
-        + pars.test.data.num_velocity_fd // 2,
-        delay_window_pad=0,
-        shardings=shardings.test.l2,
-    )
-    koop_efun_vals_tst = evaluate_koopman_eigenfunction(
-        (pars.train.kernel, pars.train.koopman),
-        c_k,
-        impl_l2,
-        impl_eval_kaf_tst,
-        kernel,
-        pars.train.pred.idx_koopman_eig,
-        train_data,
-        kernel_eigen,
-        koopman_eigen,
-        test_data,
-    )
-    koop_efun_test_data = clim.TimedResponse(
-        time=pars.test.data.to_datetime_index(),
-        response=koop_efun_vals_tst.real,
+        kaf_test_data,
+        pars.train.koopman_kaf_pred.which_kernel_eigs,
     )
 
     # Plot running forecast
     if (
         PLOT_MODE is not None
-        and not {"all", "running_pred"}.isdisjoint(WHICH_PLOTS)
+        and not {"all", "kaf_running_pred"}.isdisjoint(WHICH_PLOTS)
         and LEAD_TIMES_PLT is not None
     ):
-        _, plot_pred = make_running_pred_plotter(
-            pars.test.data, koop_efun_test_data, preds
+        _, plot_pred = make_kaf_running_pred_plotter(
+            pars.test.data,
+            kaf_test_data,
+            kaf_preds,
+            delay_embedding_alignment="end",
+            var_label=f"$\\zeta_{{{pars.train.koopman_kaf_pred.idx_koopman_eig}}}$",
         )
         if LEAD_TIMES_PLT == "interactive":
             while True:
@@ -1510,17 +1901,20 @@ def main():
     # Plot time series forecast
     if (
         PLOT_MODE is not None
-        and not {"all", "pred_timeseries"}.isdisjoint(WHICH_PLOTS)
+        and not {"all", "kaf_pred_timeseries"}.isdisjoint(WHICH_PLOTS)
         and INITIALIZATION_TIMES_PLT is not None
     ):
-        _, plot_pred_ts = make_pred_timeseries_plotter(
-            pars.test.data, koop_efun_test_data, preds
+        _, plot_pred_ts = make_kaf_pred_timeseries_plotter(
+            pars.test.data,
+            kaf_test_data,
+            kaf_preds,
+            delay_embedding_alignment="end",
         )
         if INITIALIZATION_TIMES_PLT == "interactive":
             while True:
                 i = input(
                     "Select initialization time "
-                    f"0-{pars.test.data.num_samples} to plot, "
+                    f"0-{pars.test.data.num_samples - 1} to plot, "
                     "or press Enter to continue. "
                 )
                 if i == "":
@@ -1539,8 +1933,9 @@ def main():
     # Compute forecast skill scores
     skill_scores = compute_skill_scores(
         pars.test.data,
-        koop_efun_test_data,
-        preds,
+        kaf_test_data,
+        kaf_preds,
+        dropna=True,
     )
     ts = jnp.arange(pars.test.num_pred_steps + 1)
     match pars.train.data.time_sampling:
@@ -1550,7 +1945,9 @@ def main():
             timestep_str = "months"
     print(
         tabulate(
-            jnp.vstack((ts, skill_scores["nrmses"], skill_scores["accs"])).T,
+            jnp.vstack(
+                (ts, skill_scores["nrmses"], skill_scores["accs"].real)
+            ).T,
             headers=[
                 f"Lead time ({timestep_str})",
                 "Normalized RMSE",
@@ -1561,7 +1958,7 @@ def main():
     )
 
     # Plot forecast skill scores
-    if PLOT_MODE is not None and not {"all", "skill_scores"}.isdisjoint(
+    if PLOT_MODE is not None and not {"all", "kaf_skill_scores"}.isdisjoint(
         WHICH_PLOTS
     ):
         plot_forecast_skill_scores(pars.test.data, skill_scores)

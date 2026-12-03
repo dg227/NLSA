@@ -79,6 +79,9 @@ class Var(StrEnum):
     CP = "cp"
     """Convective precipitation."""
 
+    TP = "tp"
+    """Total precipitation."""
+
     LSP = "lsp"
     """Large-scale precipitation."""
 
@@ -93,6 +96,24 @@ class Var(StrEnum):
 
     LAI_LW = "lai_lv"
     """Lead area index, low vegetation."""
+
+    U10 = "u10"
+    """10-meter zonal winds."""
+
+    V10 = "v10"
+    """10-meter meridional winds."""
+
+    Z = "z"
+    """Geopotential height."""
+
+    @property
+    def is_ocean_only(self) -> bool:
+        """Check whether ECMW variable is ocean-only."""
+        match self:
+            case Var.SST:
+                return True
+            case _:
+                return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +146,11 @@ class DataSpecs[T: TimeSampling, S: SpaceSampling](
     def input_varnames(self) -> Sequence[str]:
         """Return input_varnames property of ERA5DataSpecs object."""
         return [var.value for var in self.vars]
+
+    @property
+    def is_ocean_only(self) -> Sequence[bool]:
+        """Check if variables are ocean-only."""
+        return [var.is_ocean_only for var in self.vars]
 
     @property
     def min_lon(self) -> float | None:
@@ -252,6 +278,49 @@ def indo_pacific_domain[S: SpaceSampling](
         step_lon=step_lon,
         min_lat=-60,
         max_lat=20,
+        step_lat=step_lat,
+        sampling=sampling,
+    )
+
+
+def tropical_belt_domain[S: SpaceSampling](
+    sampling: S = "pointwise",
+    min_lat: int = -15,
+    max_lat: int = 15,
+    step_lon: int | None = None,
+    step_lat: int | None = None,
+    dateline: bool = True,
+) -> Domain[S]:
+    """ERA5 tropical belt domain."""
+    if dateline:
+        min_lon = -180
+        max_lon = 180
+    else:
+        min_lon = 0
+        max_lon = 360
+    return Domain(
+        min_lon=min_lon,
+        max_lon=max_lon,
+        step_lon=step_lon,
+        min_lat=min_lat,
+        max_lat=max_lat,
+        step_lat=step_lat,
+        sampling=sampling,
+    )
+
+
+def maritime_continent_domain[S: SpaceSampling](
+    sampling: S = "pointwise",
+    step_lon: int | None = None,
+    step_lat: int | None = None,
+) -> Domain[S]:
+    """ERA5 maritime continent domain."""
+    return Domain(
+        min_lon=120,
+        max_lon=150,
+        step_lon=step_lon,
+        min_lat=-5,
+        max_lat=5,
         step_lat=step_lat,
         sampling=sampling,
     )

@@ -505,7 +505,9 @@ def make_dataset(
     | Sequence[ImplementsGriddedVar] = IndoPacificVar.SST,
     date_range: tuple[str, str] | None = None,
     standardize: bool = False,
-    climatology_date_range: tuple[str, str] | tuple[Timestamp, Timestamp] | None = None,
+    climatology_date_range: tuple[str, str]
+    | tuple[Timestamp, Timestamp]
+    | None = None,
     remove_climatology: bool = True,
     root_dir: str | Path | None = None,
 ) -> Dataset:
@@ -967,8 +969,19 @@ def compute_response_skill_scores(
     test_data: Data,
     fys_pred: Vtsts,
     dropna: bool = False,
+    delay_embedding_alignment: Literal["start", "center", "end"]
+    | None = "end",
 ) -> SkillScores:
     """Compute NRMSE and ACC skill scores over the prediction ensemble."""
+    match delay_embedding_alignment:
+        case "end":
+            i0 = pars.delay_embedding_end
+        case "center":
+            i0 = pars.delay_embedding_center
+        case "start":
+            i0 = pars.delay_embedding_origin
+        case None:
+            i0 = 0
     num_pred_steps = fys_pred.shape[1] - 1
     i0 = pars.delay_embedding_end
     i1 = i0 + num_pred_steps + pars.num_samples

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nlsa"
-version = "0.4"
+version = "0.5"
 description = "Data-driven algorithms for dynamical systems"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -58,7 +58,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda = [
-    "jax[cuda]==0.8.0"
+    "jax[cuda13]"
 ]
 cuda13 = [
     "jax[cuda13]"
@@ -69,7 +69,6 @@ jax08 = [
 xarray_complete = [
     "xarray[complete]"
 ]
-
 dev = [
     "flake8",
     "h5py-stubs",
@@ -94,7 +93,9 @@ addopts = [
 ]
 
 [project.urls]
-"Homepage" = "https://dg227.github.io/NLSA"
+Homepage = "https://dg227.github.io/NLSA"
+Repository = "https://dg227.github.io/NLSA"
+Changelog = "https://dg227.github.io/NLSA/blob/main/Python/CHANGELOG.md"
 
 [tool.mypy]
 mypy_path = "src"
@@ -112,16 +113,13 @@ no_implicit_reexport = true
 plugins = "numpy.typing.mypy_plugin"
 
 [tool.pyright]
-pythonVersion = "3.15"
-include = ["src"]
-exclude = ["**/node_modules",
-    "**/__pycache__"
-]
+pythonVersion = "3.14"
+include = ["src", "examples"]
 typeCheckingMode = "strict"
 reportUnusedVariable = "error"
 
 [tool.ruff]
-target-version = "py313"
+target-version = "py314"
 line-length = 79
 
 [tool.ruff.lint]
